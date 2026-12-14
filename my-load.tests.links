@@ -1,0 +1,3 @@
+# <definition> TAB <test title> TAB <the case>: a test the gate cannot see a definition depends on
+launcher	--help, --version, a bad option, a stray word, --install not as root	the dispatch and option parsing outside every definition
+launcher	an unexpected error: rc 1, the trace in a file	the top-level except around main

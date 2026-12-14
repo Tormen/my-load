@@ -1,5 +1,100 @@
 # my-load
 
+`my-load` shows what loaded this Mac: who used its CPU, its memory and its disks, since when. A collector
+measures once a minute (`EVERY`), as root (a LaunchDaemon that `my-load --install` sets up), and keeps one line a
+minute; `my-load` only reads those lines -- it starts no `ps`, so it answers in a sandboxed session too, and about
+a time that is over.
+
+```sh
+my-load                      # right now, and the past 24 hours
+my-load 1h                   # right now, and the past hour
+my-load 6h                   # the last 6 hours
+my-load 10:41-10:45          # today, between two times
+my-load 2026-12-07           # that day
+my-load 2026-12-07 10:41-10:45
+my-load 2h suite             # every what whose name holds "suite"
+my-load explain              # why the last hour's load was what it was
+my-load explain 2026-12-07 12:50-00:20    # an end before its start: the next day's
+my-load last                 # the newest record, its one JSON line (for tools)
+```
+
+**A what** is the name a process counts for. my-load asks each `NAMERS` command (my-ai's: `my-ai load-whats`;
+my-rollout's: `my-rollout load-whats`) for the first four kinds and names the rest itself:
+
+| kind | what | which processes |
+|---|---|---|
+| suite | `suite <tool> (<what ran it>)` | a `--run-tests` and all it starts, whatever their parent (they carry its test's folder) |
+| session | `session <name>` | a session's harness and every command it runs |
+| my-ai | `my-ai's supervisors`, `the scheduler`, `a status line's my-ai` | my-ai's own, by their job |
+| step | `step <folder>` | a rollout step's `cmd.sh` or `check.sh` and all it starts |
+| tool | `<program>` | any other program below none of these, by its name: `rsync`, `git` |
+| system | `<program>` | the same, of a user that is no person's (root, `_spotlight`): `mds_stores`, `bztransmit` |
+
+Each number is of the whole machine: 100% is every core busy for the whole minute. CPU a process's children used
+before they ended counts for that process's what. What the collector could not charge to anyone -- a process whose
+parent ended with it between two looks -- is the row `not seen`: the machine's busy time less everything charged.
+A namer that failed or took over `NAMER_TO` is said in that minute's row; its processes are then named by program
+and user.
+
+**Now** opens every view whose span ends now (no `<SPAN>`, or `1h`, `2d`), from the newest record: the load and
+what it is made of -- processes running (R) and in disk wait (U) -- the whats that carry it, each with its
+processes in disk wait, its CPU and its commonest command with that command's commonest parent (the parent's
+parent too when the parent is a shell or python: a storm of one short-lived helper is named by who starts it), and
+the listing time of every volume. A newest record older than two `EVERY` is said instead: the collector is not
+running.
+
+**The timeline** has a row per minute, per hour over the default 24 hours: the smallest of 1, 2, 5, 10, 15, 30
+minutes, 1, 2, 6 hours and 1 day that gives 30 rows at most. A row has the load (of several records: its average /
+its peak), the machine's busy share, the most processes in disk wait at once, the what that carried the most of
+the load with its share -- a what's load is the cores it kept busy plus its processes in disk wait -- and the
+slowest listing that took more than a second -- the collector lists, and times, every mounted volume's root and
+each `VOLUMES` folder. **The ranking** has a row per what: its average and its peak share with the minute of the
+peak, `since` -- the minute from which it has been above 1% without a break, which may lie before the span -- its
+CPU seconds, its memory at its peak, and the bytes it read and wrote. **The disks** block has a row per disk that
+moved more than 1 MB/s: read and written, and the what that moved the most of it. With a `<WHAT>`, the timeline is
+that what's alone.
+
+**`my-load explain [<SPAN>]`** says why the load was what it was. Its first lines are the verdict: the load's range
+and, at its peak, how many threads were running (state R) and how many in uninterruptible wait (U: a disk, nearly
+always). More waiting than running is `waiting on disks, not CPU`; more running than cores is `more to run than
+cores`; neither is said as the two counts alone. Then, of the processes that ran or waited:
+- **a row per command** -- the processes of one program, user, what and volume, shown with the words their
+  commands share and `...` where they differ (`doveadm fetch ... mailbox ai`): the most at once and when, the
+  minutes it was there, its oldest process's age; below it the user, the what and the volume. A process's volume
+  is the mounted volume a path among its arguments lies on, else its working directory's.
+- **a row per volume**: the most processes on it at once, and the slowest listing of its root.
+- **the processes older than an hour** at the peak: `find -x /Volumes/backup/horse  root  5h26m`.
+- **a row per user**: its processes, its CPU share, how many of its processes ran or waited.
+
+`-V` adds each such process of the peak minute: pid, parent, user, age, state, what it waits in (`ps`'s `wchan`),
+its parents' programs up to launchd, and its command.
+
+A minute the collector did not run -- the Mac asleep, or too loaded to start it -- has no row, and the first line
+says how many are missing. `-V` adds the whats under 1%, the memory level and the swap of each row.
+
+**The records** are `DATA_BASE_DIR/my-load/<YYYY-MM-DD>.jsonl` (written by root, readable by every user), a line a
+minute, appended in one write; a line cut by a power loss is skipped and said. A day that is over is compressed
+(`.jsonl.gz`); days older than `KEEP` are removed. About 3 MB for today and under 1 MB a kept day; a day like
+2026-12-07, with 30 processes waiting in every minute, about 15 MB and 2 MB (estimates).
+
+## Setup
+
+On the Mac to watch, as root: `my-load --install` -- the collector's LaunchDaemon (`my-load.collect`, every
+`EVERY`; `EVERY = 0` removes it) and the records' folder; a second run changes nothing. A tool that names
+processes registers its namer from its own `--install`, as root: `my-load namer add "my-ai load-whats"` puts the
+command into `NAMERS` of the LOCAL config once, and `NAMER_USER` to the root shell's user (`SUDO_USER`).
+
+The config, `my-load.conf`:
+
+| Key | Default | What it does |
+|---|---|---|
+| `EVERY` | `1m` | how often the collector measures (its job's interval); `0` no collector, `my-load` then says so |
+| `KEEP` | `14d` | the days of records kept |
+| `VOLUMES` | empty | more folders listed at each measurement, beside every mounted volume's root: the time a listing takes is what a hung disk looks like |
+| `NAMERS` | empty | commands that name processes, one a line: each reads a JSON line per process (pid, ppid, user, start, command) and prints `<pid>` TAB `<kind>` TAB `<what>` for each it knows; the first to name a process wins |
+| `NAMER_USER` | empty | the user every namer runs as (never root) |
+| `NAMER_TO` | `10s` | how long one namer may take |
+
 ## Learned
 
 ### 2026-12-14 04:11  #FROM:,rollout/2026-12-14_034338_my-load_load-look/probe.py@65cc04b354 (an 18-core Mac, root, Darwin 27, Python 3.15.3)

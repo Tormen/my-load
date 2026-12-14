@@ -1,0 +1,2909 @@
+#!/usr/bin/env -S python3 -I -S -B
+"""my-load -- what loads this Mac: who used its CPU, its memory and its disks, since when.
+
+A collector (`my-load collect`, as root, from the LaunchDaemon `--install` sets
+up) measures once a minute and appends ONE JSON line to a day file; the view
+and `explain` only read those lines -- they start no `ps`, so they answer in a
+sandbox too, and about a time that is over. Stdlib only: -I keeps PYTHONPATH
+and the user's site out, -S skips site.
+"""
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+import datetime
+import gzip
+import hashlib
+import json
+import os
+import plistlib
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Final, Literal, NoReturn, Protocol, cast
+
+NAME: Final = "my-load"
+VERSION: Final = "0.1"
+SCRIPT_COMMIT = ""
+CONFIG_ENV: Final = "MY_LOAD_CONFIG"
+LABEL: Final = "my-load.collect"            # the collector's LaunchDaemon
+
+# The seams the tests plant through (test_plant); read at call time, never Final.
+site_conf = "/LINKS/default/site.conf"      # the one site path this tool knows
+launchd_dir = "/Library/LaunchDaemons"
+ps_path = "/bin/ps"
+list_to = 20.0                              # a listing not back by then is recorded as None
+
+
+def now_s() -> float:
+    return time.time()
+
+
+def is_root() -> bool:
+    return os.geteuid() == 0
+
+
+# ---------------------------------------------------------------------------
+# failure
+
+class Err(Exception):
+    """The tool's one failure; its code names the line that raised it."""
+
+    def __init__(self, code: str, msg: str, exit_code: int = 1) -> None:
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+        self.exit_code = exit_code
+
+
+def err(code: str, msg: str, exit_code: int = 1) -> NoReturn:
+    raise Err(code, msg, exit_code)
+
+
+# What the run is doing right now -- said when it is interrupted (Ctrl-C).
+PHASE = ["starting"]
+
+
+# ---------------------------------------------------------------------------
+# output: the result on stdout, -V and -D add, warnings and errors on stderr
+
+@dataclass
+class Out:
+    vrb: bool = False
+    dbg: bool = False
+
+
+OUT = Out()
+
+
+def out(line: str) -> None:
+    sys.stdout.write(line + "\n")
+
+
+def dbg(line: str) -> None:
+    if OUT.dbg:
+        sys.stderr.write(f" ~~~ {line}\n")
+
+
+def warn(line: str) -> None:
+    sys.stderr.write(f"{NAME}: {line}\n")
+
+
+def run(cmd: Sequence[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    dbg(shlex.join(cmd))
+    try:
+        return subprocess.run(list(cmd), capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        err("001", f"cannot run {cmd[0]}: {e.strerror}")
+
+
+# ---------------------------------------------------------------------------
+# the config: plain KEY="value" lines, read and never run
+
+DEFAULT_CONFIG: Final = """\
+## my-load.conf -- what loads this Mac (my-load --help). Plain KEY="value" lines, read and never run;
+## a value may span lines. A key left out keeps its default; the LOCAL file (the site's
+## CONFIG_LOCAL_DIR) is read last and wins.
+
+## how often the collector measures (its LaunchDaemon's interval: 30s, 1m, 5m); 0: no collector
+EVERY="1m"
+
+## the days of records kept
+KEEP="14d"
+
+## more folders listed at each measurement, one a line, beside every mounted volume's root:
+## the time a listing takes is what a hung disk looks like
+VOLUMES=""
+
+## commands that name processes, one a line: each reads a JSON line per process (pid, ppid,
+## user, start, command) and prints <pid> TAB <kind> TAB <what> for each it knows; the first
+## to name a process wins (`my-load namer add <COMMAND>` puts one here)
+NAMERS=""
+
+## the user every namer runs as (never root)
+NAMER_USER=""
+
+## how long one namer may take
+NAMER_TO="10s"
+"""
+
+ASSIGN: Final = re.compile(r'^[ \t]*([A-Za-z_][A-Za-z0-9_]*)="([^"$`]*)"[ \t]*$', re.M)
+
+
+def parse_assignments(path: str, text: str, why: str) -> dict[str, str]:
+    """TEXT's KEY="value" lines -- a value may span lines and holds no ", $ or `; anything but a
+    blank line or a comment is an error naming its line, WHY saying what the file is."""
+    kv: dict[str, str] = {}
+    pos = 0
+    for m in ASSIGN.finditer(text):
+        stray(path, text, pos, m.start(), why)
+        kv[m.group(1)] = m.group(2)
+        pos = m.end()
+    stray(path, text, pos, len(text), why)
+    return kv
+
+
+def stray(path: str, text: str, a: int, b: int, why: str) -> None:
+    for i, line in enumerate(text[a:b].split("\n")):
+        if line.strip() and not line.lstrip().startswith("#"):
+            err("002", f'{path}:{text.count(chr(10), 0, a) + 1 + i}: not a KEY="value" line -- {why}')
+
+
+@dataclass(frozen=True)
+class Site:
+    """What the site file says; not there: the neutral values."""
+    search: str = ""                # CONFIG_SEARCH_DIR
+    local: str = ""                 # CONFIG_LOCAL_DIR
+    data: str = "/var/db"           # DATA_BASE_DIR
+    logs: str = "/var/log"          # LOG_BASE_DIR
+    host: str = ""                  # HOST
+
+
+def read_site() -> Site:
+    """The site file, read and never run. Not there: the neutral values. There but unreadable -- a
+    link to nothing, a folder it cannot search -- an error: the neutral values would quietly look in
+    other places than every other tool of the site."""
+    path = site_conf
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            err("003", f"cannot read {path} (a link to nothing) -- the site's directories for every tool")
+        return Site()
+    except OSError as e:
+        err("004", f"cannot read {path} ({e.strerror}) -- the site's directories for every tool")
+    dbg(f"read {path}")
+    kv = parse_assignments(path, text, "the site file is read the same by every tool, never run")
+    d = Site()
+    return Site(kv.get("CONFIG_SEARCH_DIR", ""), kv.get("CONFIG_LOCAL_DIR", ""),
+                kv.get("DATA_BASE_DIR", "") or d.data, kv.get("LOG_BASE_DIR", "") or d.logs, kv.get("HOST", ""))
+
+
+@dataclass(frozen=True)
+class Conf:
+    every: int                      # s; 0: no collector
+    keep: int                       # days
+    volumes: tuple[str, ...]
+    namers: tuple[str, ...]
+    namer_user: str
+    namer_to: float
+    records: str                    # DATA_BASE_DIR/my-load
+    logs: str                       # LOG_BASE_DIR/my-load
+    host: str
+    local: str                      # the file `namer add` writes: $MY_LOAD_CONFIG, else the LOCAL file
+    files: tuple[str, ...]          # the files read, in order
+
+
+def config_files(site: Site) -> list[str]:
+    """$MY_LOAD_CONFIG alone; else the site's GLOBAL file, the first of the search, the LOCAL file
+    (unless it is one of those) -- in that order, so a later key wins."""
+    env = os.environ.get(CONFIG_ENV, "")
+    if env:
+        if not os.path.isfile(env):
+            err("005", f"config file '{env}' is not there (${CONFIG_ENV})")
+        return [env]
+    near = site.search
+    files = [f"{near}/{NAME}.conf.GLOBAL"] if near and os.path.isfile(f"{near}/{NAME}.conf.GLOBAL") else []
+    search = ([f"{near}/{NAME}.conf", f"{near}/{NAME}"] if near else []) + [
+        os.path.expanduser(f"~/.{NAME}.conf"), f"/etc/{NAME}.conf", f"/usr/local/etc/{NAME}.conf"]
+    files += [p for p in search if os.path.isfile(p)][:1]
+    local = f"{site.local}/{NAME}.conf" if site.local else ""
+    if local and os.path.isfile(local) and os.path.realpath(local) not in {os.path.realpath(f) for f in files}:
+        files.append(local)
+    return files
+
+
+def duration(v: str, key: str) -> int:
+    m = re.fullmatch(r"(\d+)([smhd]?)", v.strip())
+    if not m:
+        err("006", f'{key}="{v}": a duration -- 30s, 1m, 2h, 14d')
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def dur_word(s: float) -> str:
+    n = int(s)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if n and n % size == 0:
+            return f"{n // size}{unit}"
+    return f"{n}s"
+
+
+def lines_of(v: str) -> tuple[str, ...]:
+    return tuple(x.strip() for x in v.splitlines() if x.strip())
+
+
+def read_conf() -> Conf:
+    site = read_site()
+    files = config_files(site)
+    kv = parse_assignments("the defaults", DEFAULT_CONFIG, "the tool's own")
+    for f in files:
+        try:
+            with open(f) as fh:
+                text = fh.read()
+        except OSError as e:
+            err("007", f"cannot read the config '{f}' ({e.strerror})")
+        dbg(f"read {f}")
+        got = parse_assignments(f, text, "the config is read, never run")
+        for k in got:
+            if k not in kv:
+                err("008", f"{f}: no key {k} -- the keys are {', '.join(kv)}")
+        kv.update(got)
+    keep = duration(kv["KEEP"], "KEEP")
+    if keep < 86400 or keep % 86400:
+        err("009", f'KEEP="{kv["KEEP"]}": whole days, 1d or more')
+    every = duration(kv["EVERY"], "EVERY")
+    env = os.environ.get(CONFIG_ENV, "")
+    return Conf(every=every, keep=keep // 86400, volumes=lines_of(kv["VOLUMES"]), namers=lines_of(kv["NAMERS"]),
+                namer_user=kv["NAMER_USER"].strip(), namer_to=float(duration(kv["NAMER_TO"], "NAMER_TO")),
+                records=f"{site.data}/{NAME}", logs=f"{site.logs}/{NAME}",
+                host=site.host or socket.gethostname().split(".")[0],
+                local=env or (f"{site.local}/{NAME}.conf" if site.local else ""), files=tuple(files))
+
+
+def create_config(target: str) -> int:
+    """--create-config [FILE]: the defaults on stdout, or into FILE (never over one)."""
+    if not target:
+        sys.stdout.write(DEFAULT_CONFIG)
+        return 0
+    if os.path.lexists(target):
+        err("010", f"'{target}' exists -- not overwritten; remove it first, or write elsewhere")
+    tmp = f"{target}.{NAME}-{os.getpid()}"
+    try:
+        with open(tmp, "w") as fh:
+            fh.write(DEFAULT_CONFIG)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except OSError as e:
+        err("011", f"cannot write '{target}': {e.strerror}")
+    out(f"{NAME}: the default config written to {target}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# the record: load_line and load_parsed are the only two places that know its JSON
+
+@dataclass(frozen=True)
+class Disk:
+    """A disk's bytes in a record's span, and the whats that moved the most of them."""
+    disk: str
+    label: str                              # the volumes on it, by their last name
+    read: int
+    written: int
+    by: tuple[tuple[str, int], ...]         # (what, bytes read + written), the most first
+
+
+@dataclass(frozen=True)
+class WhatRow:
+    """One what in a record's span."""
+    name: str
+    kind: str                               # suite session my-ai step tool system, none (not seen)
+    cpu: float                              # CPU-s, its ended children's included
+    mem: int                                # footprint, now
+    procs: int
+    read: int
+    written: int
+    oldest: float                           # its oldest process's start
+    waiting: int                            # processes in U
+    running: int                            # processes in R
+    command: str                            # its commonest command, cut at 200
+    parent: str                             # that command's commonest parent
+    grandparent: str                        # ...and its parent, when the parent is a shell or python
+
+
+@dataclass(frozen=True)
+class Waiter:
+    """A process that ran (R) or waited on a disk (U) at the look."""
+    pid: int
+    ppid: int
+    user: str
+    start: float
+    state: Literal["R", "U"]
+    wchan: str
+    command: str                            # cut at 200
+    what: str
+    volume: str | None                      # None: none found
+    parents: tuple[str, ...]                # its parents' programs, the nearest first, up to launchd
+
+
+@dataclass(frozen=True)
+class UserRow:
+    user: str
+    procs: int
+    cpu: float
+    active: int                             # processes that ran or waited
+
+
+@dataclass(frozen=True)
+class LoadRecord:
+    """One measurement: when it was taken and the span it covers, the load averages, the cores, the
+    machine's busy seconds, the memory level and swap, each watched folder's listing time (None: not
+    done), each disk's bytes read and written, each what's CPU seconds, footprint, processes, bytes
+    read and written and its oldest process's start, the count of threads per state, each process
+    that runs or is in uninterruptible wait, each user's processes and CPU seconds, and which namers
+    answered."""
+    t: float
+    span: float                             # s since the look before; 0: the first look
+    load: tuple[float, float, float]
+    cores: int
+    busy: float                             # core-seconds busy in the span
+    mem_level: int                          # kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical
+    swap: float                             # GB used
+    listings: tuple[tuple[str, float | None], ...]
+    refused: tuple[str, ...]                # folders the system refused to list
+    disks: tuple[Disk, ...]
+    whats: tuple[WhatRow, ...]
+    states: tuple[tuple[str, int], ...]     # threads per state: R running, U disk wait, S, ...
+    waiters: tuple[Waiter, ...]             # 200 at most
+    waiters_more: int
+    users: tuple[UserRow, ...]
+    namers: tuple[tuple[str, str], ...]     # (command, what it did)
+
+
+WAITERS_MAX: Final = 200
+COMMAND_MAX: Final = 200
+
+
+def load_line(r: LoadRecord) -> str:
+    """R as its one JSON line; "t" comes first, so a line cut short still says its minute."""
+    return json.dumps(dataclasses.asdict(r), separators=(",", ":"))
+
+
+def jo(x: object) -> dict[str, object]:
+    if not isinstance(x, dict):
+        raise ValueError("no object")
+    return cast("dict[str, object]", x)
+
+
+def jl(x: object) -> list[object]:
+    if not isinstance(x, list):
+        raise ValueError("no list")
+    return cast("list[object]", x)
+
+
+def jf(x: object) -> float:
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        raise ValueError("no number")
+    return float(x)
+
+
+def ji(x: object) -> int:
+    if isinstance(x, bool) or not isinstance(x, int):
+        raise ValueError("no int")
+    return x
+
+
+def js(x: object) -> str:
+    if not isinstance(x, str):
+        raise ValueError("no str")
+    return x
+
+
+def jfn(x: object) -> float | None:
+    return None if x is None else jf(x)
+
+
+def jsn(x: object) -> str | None:
+    return None if x is None else js(x)
+
+
+def load_parsed(line: str) -> LoadRecord | None:
+    """LINE as a record; None for a line that is not one (cut by a power loss)."""
+    try:
+        d = jo(json.loads(line))
+        ld = jl(d["load"])
+        disks = [jo(x) for x in jl(d["disks"])]
+        whats = [jo(x) for x in jl(d["whats"])]
+        waiters = [jo(x) for x in jl(d["waiters"])]
+        users = [jo(x) for x in jl(d["users"])]
+        return LoadRecord(
+            t=jf(d["t"]), span=jf(d["span"]), load=(jf(ld[0]), jf(ld[1]), jf(ld[2])), cores=ji(d["cores"]),
+            busy=jf(d["busy"]), mem_level=ji(d["mem_level"]), swap=jf(d["swap"]),
+            listings=tuple((js(p[0]), jfn(p[1])) for p in map(jl, jl(d["listings"]))),
+            refused=tuple(js(x) for x in jl(d["refused"])),
+            disks=tuple(Disk(js(x["disk"]), js(x["label"]), ji(x["read"]), ji(x["written"]),
+                             tuple((js(b[0]), ji(b[1])) for b in map(jl, jl(x["by"])))) for x in disks),
+            whats=tuple(WhatRow(js(x["name"]), js(x["kind"]), jf(x["cpu"]), ji(x["mem"]), ji(x["procs"]),
+                                ji(x["read"]), ji(x["written"]), jf(x["oldest"]), ji(x["waiting"]),
+                                ji(x["running"]), js(x["command"]), js(x["parent"]), js(x["grandparent"]))
+                        for x in whats),
+            states=tuple((js(p[0]), ji(p[1])) for p in map(jl, jl(d["states"]))),
+            waiters=tuple(Waiter(ji(x["pid"]), ji(x["ppid"]), js(x["user"]), jf(x["start"]),
+                                 "R" if js(x["state"]) == "R" else "U", js(x["wchan"]), js(x["command"]),
+                                 js(x["what"]), jsn(x["volume"]), tuple(js(p) for p in jl(x["parents"])))
+                          for x in waiters),
+            waiters_more=ji(d["waiters_more"]),
+            users=tuple(UserRow(js(x["user"]), ji(x["procs"]), jf(x["cpu"]), ji(x["active"])) for x in users),
+            namers=tuple((js(p[0]), js(p[1])) for p in map(jl, jl(d["namers"]))))
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# the records: a day file a day, appended in one write; a day that is over is gzipped
+
+DAY_FILE: Final = re.compile(r"(\d{4}-\d{2}-\d{2})\.jsonl(\.gz)?")
+
+
+def day_of(t: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def day_add(day: str, n: int) -> str:
+    return (datetime.date.fromisoformat(day) + datetime.timedelta(days=n)).isoformat()
+
+
+def load_store(folder: str, r: LoadRecord, keep: int) -> None:
+    """Append R to its day's file with one os.write on an O_APPEND descriptor, mode 0644; at a day's
+    first record, gzip the days that are over and remove those past KEEP days."""
+    path = os.path.join(folder, f"{day_of(r.t)}.jsonl")
+    if not os.path.exists(path):
+        load_tidy(folder, day_of(r.t), keep)
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.fchmod(fd, 0o644)
+        size = os.fstat(fd).st_size
+        # a line cut by a power loss ends without its newline: the next one starts on a line of its own
+        lead = b"\n" if size and os.pread(fd, 1, size - 1) != b"\n" else b""
+        os.write(fd, lead + (load_line(r) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def load_tidy(folder: str, today: str, keep: int) -> None:
+    """The record files before TODAY: gzipped (temp file + rename), removed when KEEP days old.
+    A file of another name is not a record and stays."""
+    cutoff = day_add(today, -keep)
+    for name in sorted(os.listdir(folder)):
+        m = DAY_FILE.fullmatch(name)
+        if not m or m.group(1) >= today:
+            continue
+        path = os.path.join(folder, name)
+        if m.group(1) <= cutoff:
+            dbg(f"remove {path} (KEEP)")
+            os.remove(path)
+        elif not m.group(2):
+            tmp = f"{path}.gz.tmp"
+            with open(path, "rb") as src, gzip.open(tmp, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, f"{path}.gz")
+            os.remove(path)
+
+
+def day_files(folder: str) -> list[tuple[str, str]]:
+    """(day, path) of every record file, the oldest first; a day both gzipped and plain (an
+    interrupted gzip) has both."""
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        err("012", f"cannot read the records' folder {folder} ({e.strerror})")
+    got = [(m.group(1), m.group(2) or "", n) for n in names if (m := DAY_FILE.fullmatch(n))]
+    return [(d, os.path.join(folder, n)) for d, _, n in sorted(got, key=lambda x: (x[0], x[1] == ""))]
+
+
+def load_records(folder: str, start: float, end: float) -> tuple[list[LoadRecord], list[str]]:
+    """The records from START to END, from the days' files, plain or .gz -- and a line naming each
+    file's lines that could not be read."""
+    first, last = day_of(start), day_of(end - 1)
+    recs: dict[float, LoadRecord] = {}
+    notes: list[str] = []
+    for day, path in day_files(folder):
+        if not first <= day <= last:
+            continue
+        dbg(f"read {path}")
+        cut: list[str] = []
+        try:
+            with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    r = load_parsed(line)
+                    if r is None:
+                        m = re.match(r'\{"t":(\d+(?:\.\d+)?)', line)
+                        cut.append(hm(float(m.group(1))) if m else "an unknown minute")
+                    elif start <= r.t < end:
+                        recs[r.t] = r
+        except (OSError, EOFError) as e:
+            notes.append(f"{os.path.basename(path)} not read to its end ({e}): its other lines are")
+        if cut:
+            notes.append(f"{len(cut)} line{'s' if len(cut) > 1 else ''} of {os.path.basename(path)} not read "
+                         f"(cut at {', '.join(cut)}: a power loss)")
+    return [recs[t] for t in sorted(recs)], notes
+
+
+def newest_line(folder: str) -> str:
+    """The newest record's line, as stored; "" when there is none."""
+    for _, path in reversed(day_files(folder)):
+        with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as fh:
+            good = [ln.strip() for ln in fh if ln.strip() and load_parsed(ln) is not None]
+        if good:
+            return good[-1]
+    return ""
+
+
+def no_records(c: Conf) -> NoReturn:
+    err("013", f"no load records in {c.records}: the collector's job ({LABEL}) has not run -- "
+               f"{NAME} --install as root sets it up; EVERY = {dur_word(c.every) if c.every else '0'}")
+
+
+# ---------------------------------------------------------------------------
+# the machine: a look's source -- this Mac as root, or a file of the tests
+
+@dataclass(frozen=True)
+class Proc:
+    pid: int
+    ppid: int
+    user: str
+    uid: int
+    start: float
+    state: str
+    wchan: str
+    command: str
+    cwd: str
+    cpu: float                              # own CPU-s
+    child_cpu: float                        # its ended (reaped) children's
+    mem: int                                # footprint
+    read: int
+    written: int
+
+
+class LoadSource(Protocol):
+    def now(self) -> float: ...
+    def procs(self) -> list[Proc]: ...
+    def ticks(self) -> tuple[int, int]: ...                 # (busy, all) since boot
+    def cores(self) -> int: ...
+    def loadavg(self) -> tuple[float, float, float]: ...
+    def mounts(self) -> list[tuple[str, str]]: ...         # (device, mount point): / and below /Volumes
+    def disk_of(self, device: str, mount: str) -> str: ...
+    def disks(self) -> dict[str, tuple[int, int]]: ...     # disk: (bytes read, written) since boot
+    def memory(self) -> tuple[int, float]: ...             # (level, swap GB)
+    def listing(self, path: str) -> None: ...
+    def threads(self) -> dict[str, int]: ...               # threads per state
+
+
+_LIB: list[ctypes.CDLL] = []
+_TB: list[float] = []
+
+RUSAGE_INFO_V4: Final = 4
+PROC_PIDLISTTHREADS: Final = 6
+PROC_PIDTHREADINFO: Final = 5
+PROC_PIDVNODEPATHINFO: Final = 9
+VNODEPATHINFO_SIZE: Final = 2352            # two vnode_info_path (vnode_info 152 + path 1024)
+CWD_OFFSET: Final = 152
+THREADINFO_SIZE: Final = 112                # proc_threadinfo; pth_run_state is the int32 at 24
+HOST_CPU_LOAD_INFO: Final = 3
+# rusage_info_v4 as uint64 words
+U_USER, U_SYS, U_FOOT, C_USER, C_SYS, D_READ, D_WRITE = 2, 3, 9, 12, 13, 18, 19
+RUN_STATES: Final = {1: "R", 2: "T", 3: "S", 4: "U", 5: "H"}
+
+
+class Timebase(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+def libsys() -> ctypes.CDLL:
+    """libSystem, loaded on first use: a view never needs it."""
+    if not _LIB:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.mach_host_self.restype = ctypes.c_uint32
+        tb = Timebase()
+        lib.mach_timebase_info(ctypes.byref(tb))
+        _LIB.append(lib)
+        _TB.append(tb.numer / tb.denom / 1e9)     # rusage's times are mach ticks: s = ticks x this
+    return _LIB[0]
+
+
+def all_pids() -> list[int]:
+    lib = libsys()
+    n = lib.proc_listallpids(None, 0)
+    arr = (ctypes.c_int * (n + 512))()
+    got = lib.proc_listallpids(arr, ctypes.sizeof(arr))
+    return [p for p in arr[:got] if p > 0]
+
+
+class MacSource:
+    """This Mac, read as root: ps, libproc, host_statistics, mount, diskutil, ioreg, sysctl."""
+
+    def now(self) -> float:
+        return now_s()
+
+    def procs(self) -> list[Proc]:
+        p = run([ps_path, "-axww", "-o", "pid=,ppid=,user=,uid=,lstart=,state=,wchan=,command="],
+                env={**os.environ, "LC_ALL": "C"})
+        if p.returncode != 0:
+            err("014", f"{ps_path} failed [rc {p.returncode}]: {p.stderr.strip() or 'no message'}")
+        lib = libsys()
+        rows: list[Proc] = []
+        for line in p.stdout.splitlines():
+            f = line.split(None, 10)
+            try:
+                pid, ppid, uid = int(f[0]), int(f[1]), int(f[3])
+                start = time.mktime(time.strptime(" ".join(f[4:9]), "%a %b %d %H:%M:%S %Y"))
+                wchan, _, command = f[10].partition(" ")
+            except (ValueError, IndexError):
+                continue
+            ru = (ctypes.c_uint64 * 64)()
+            if lib.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(ru)) != 0:
+                continue                    # ended since ps saw it
+            cwd = ctypes.create_string_buffer(VNODEPATHINFO_SIZE)
+            n = lib.proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, ctypes.cast(cwd, ctypes.c_void_p),
+                                 VNODEPATHINFO_SIZE)
+            path = cwd.raw[CWD_OFFSET:CWD_OFFSET + 1024].split(b"\0")[0].decode(errors="replace") \
+                if n == VNODEPATHINFO_SIZE else ""
+            tb = _TB[0]
+            rows.append(Proc(pid, ppid, f[2], uid, start, f[9], wchan, command.strip(), path,
+                             (ru[U_USER] + ru[U_SYS]) * tb, (ru[C_USER] + ru[C_SYS]) * tb,
+                             int(ru[U_FOOT]), int(ru[D_READ]), int(ru[D_WRITE])))
+        return rows
+
+    def ticks(self) -> tuple[int, int]:
+        lib = libsys()
+        cnt = ctypes.c_uint32(4)
+        arr = (ctypes.c_uint32 * 4)()      # user, system, idle, nice
+        kr = lib.host_statistics(lib.mach_host_self(), HOST_CPU_LOAD_INFO, arr, ctypes.byref(cnt))
+        if kr != 0:
+            err("015", f"host_statistics(HOST_CPU_LOAD_INFO) failed [kr {kr}]")
+        return arr[0] + arr[1] + arr[3], arr[0] + arr[1] + arr[2] + arr[3]
+
+    def cores(self) -> int:
+        return os.cpu_count() or 1
+
+    def loadavg(self) -> tuple[float, float, float]:
+        return os.getloadavg()
+
+    def mounts(self) -> list[tuple[str, str]]:
+        got: list[tuple[str, str]] = []
+        for line in run(["/sbin/mount"]).stdout.splitlines():
+            m = re.match(r"(/dev/\S+) on (.+?) \(", line)
+            if m and (m.group(2) == "/" or m.group(2).startswith("/Volumes/")):
+                got.append((m.group(1), m.group(2)))
+        return got
+
+    def disk_of(self, device: str, mount: str) -> str:
+        """The whole disk whose bytes are the volume's: its APFS physical store (for an AppleRAID
+        mirror the set's own disk), else its whole disk, else its device."""
+        p = run(["/usr/sbin/diskutil", "info", "-plist", mount])
+        name = device
+        try:
+            d = jo(plistlib.loads(p.stdout.encode()))
+            stores = jl(d.get("APFSPhysicalStores", []))
+            name = js(jo(stores[0])["APFSPhysicalStore"]) if stores else js(d.get("ParentWholeDisk", device))
+        except (ValueError, KeyError, IndexError, plistlib.InvalidFileException):
+            pass
+        m = re.search(r"disk\d+", name)
+        return m.group(0) if m else ""
+
+    def disks(self) -> dict[str, tuple[int, int]]:
+        """ioreg's Statistics of each IOBlockStorageDriver, by the disk listed after it; a RAID set
+        sits under each member, so it comes twice -- the first counts."""
+        got: dict[str, tuple[int, int]] = {}
+        pending: tuple[int, int] | None = None
+        rd, wr = re.compile(r'"Bytes \(Read\)"=(\d+)'), re.compile(r'"Bytes \(Write\)"=(\d+)')
+        for line in run(["/usr/sbin/ioreg", "-r", "-c", "IOBlockStorageDriver", "-w", "0", "-l"]).stdout.splitlines():
+            r, w = rd.search(line), wr.search(line)
+            if r and w and '"Statistics"' in line:
+                pending = (int(r.group(1)), int(w.group(1)))
+                continue
+            m = re.search(r'"BSD Name" = "(disk[0-9]+)"', line)
+            if m and pending is not None:
+                got.setdefault(m.group(1), pending)
+                pending = None
+        return got
+
+    def memory(self) -> tuple[int, float]:
+        level = run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).stdout.strip()
+        m = re.search(r"used = ([\d.]+)M", run(["/usr/sbin/sysctl", "-n", "vm.swapusage"]).stdout)
+        return (int(level) if level.isdigit() else 0), (float(m.group(1)) / 1024 if m else 0.0)
+
+    def listing(self, path: str) -> None:
+        os.listdir(path)
+
+    def threads(self) -> dict[str, int]:
+        lib = libsys()
+        got: Counter[str] = Counter()
+        info = ctypes.create_string_buffer(THREADINFO_SIZE)
+        for pid in all_pids():
+            arr = (ctypes.c_uint64 * 4096)()
+            n = lib.proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, ctypes.cast(arr, ctypes.c_void_p), ctypes.sizeof(arr))
+            for h in arr[:max(0, n) // 8]:
+                if lib.proc_pidinfo(pid, PROC_PIDTHREADINFO, h, ctypes.cast(info, ctypes.c_void_p),
+                                    THREADINFO_SIZE) == THREADINFO_SIZE:
+                    got[RUN_STATES.get(int.from_bytes(info.raw[24:28], "little"), "?")] += 1
+        return dict(got)
+
+
+class FileSource:
+    """A look read from a JSON file: the tests' machine."""
+
+    def __init__(self, path: str) -> None:
+        with open(path) as fh:
+            self.d = jo(json.load(fh))
+
+    def now(self) -> float:
+        return jf(self.d["now"])
+
+    def procs(self) -> list[Proc]:
+        rows: list[Proc] = []
+        for x in map(jo, jl(self.d.get("procs", []))):
+            rows.append(Proc(ji(x["pid"]), ji(x["ppid"]), js(x.get("user", "me")), ji(x.get("uid", 501)),
+                             jf(x.get("start", 1000.0)), js(x.get("state", "S")), js(x.get("wchan", "-")),
+                             js(x["command"]), js(x.get("cwd", "/")), jf(x.get("cpu", 0.0)),
+                             jf(x.get("child", 0.0)), ji(x.get("mem", 0)), ji(x.get("read", 0)),
+                             ji(x.get("written", 0))))
+        return rows
+
+    def ticks(self) -> tuple[int, int]:
+        t = jl(self.d.get("ticks", [0, 1]))
+        return ji(t[0]), ji(t[1])
+
+    def cores(self) -> int:
+        return ji(self.d.get("cores", 2))
+
+    def loadavg(self) -> tuple[float, float, float]:
+        ld = jl(self.d.get("load", [1.0, 1.0, 1.0]))
+        return jf(ld[0]), jf(ld[1]), jf(ld[2])
+
+    def mounts(self) -> list[tuple[str, str]]:
+        return [(js(m[0]), js(m[1])) for m in map(jl, jl(self.d.get("mounts", [["/dev/disk3s1", "/"]])))]
+
+    def disk_of(self, device: str, mount: str) -> str:
+        return js(jo(self.d.get("disk_of", {})).get(mount, ""))
+
+    def disks(self) -> dict[str, tuple[int, int]]:
+        return {k: (ji(jl(v)[0]), ji(jl(v)[1])) for k, v in jo(self.d.get("disks", {})).items()}
+
+    def memory(self) -> tuple[int, float]:
+        m = jl(self.d.get("memory", [1, 0.0]))
+        return ji(m[0]), jf(m[1])
+
+    def listing(self, path: str) -> None:
+        v = jo(self.d.get("listing", {})).get(path, 0)
+        if v == "refused":
+            raise PermissionError(1, "Operation not permitted", path)
+        time.sleep(jf(v))
+
+    def threads(self) -> dict[str, int]:
+        if "threads" in self.d:
+            return {k: ji(v) for k, v in jo(self.d["threads"]).items()}
+        return dict(Counter(p.state[:1] for p in self.procs()))
+
+
+def source() -> LoadSource:
+    return MacSource()
+
+
+# ---------------------------------------------------------------------------
+# naming: which what a process counts for
+
+@dataclass(frozen=True)
+class What:
+    name: str
+    kind: str
+
+
+INTERP: Final = re.compile(r"(?i)(python[0-9.]*|perl[0-9.]*|ruby|node|osascript|bash|dash|sh|zsh|ksh)")
+
+
+def script_at(argv: list[str]) -> int:
+    """Where an interpreter's script sits in ARGV; 0: no interpreter, or it runs -c/-m/-e code."""
+    if not INTERP.fullmatch(os.path.basename(argv[0]).lstrip("-")):
+        return 0
+    for i, a in enumerate(argv[1:], 1):
+        if a in ("-c", "-m", "-e", "-"):
+            return 0
+        if not a.startswith("-"):
+            return i
+    return 0
+
+
+def program(command: str) -> str:
+    """The program a command runs, as a person names it: an interpreter's script, else argv[0]'s
+    last name (a login shell's leading '-' left out)."""
+    argv = command.split()
+    if not argv:
+        return "?"
+    return os.path.basename(argv[script_at(argv)]).lstrip("-") or "?"
+
+
+def display(command: str) -> str:
+    """COMMAND as a person reads it: the program, then its arguments -- an interpreter, its options and
+    the paths to the program left out."""
+    argv = command.split()
+    if not argv:
+        return ""
+    i = script_at(argv)
+    return " ".join([os.path.basename(argv[i]).lstrip("-")] + argv[i + 1:])
+
+
+def name_of(p: Proc) -> What:
+    """What no namer names: its program -- a system process's with its user, as `bztransmit (root)`."""
+    prog = program(p.command)
+    if p.user == "root" or p.user.startswith("_") or p.uid < 500:
+        return What(f"{prog} ({p.user})", "system")
+    return What(prog, "tool")
+
+
+def namer_user_ids(user: str) -> tuple[int | None, int | None, list[int] | None, str]:
+    """(uid, gid, groups, home) to run a namer as USER -- the ids only when this process may switch."""
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        err("016", f"NAMER_USER '{user}': no such user")
+    if os.geteuid() != 0:
+        return None, None, None, pw.pw_dir
+    return pw.pw_uid, pw.pw_gid, os.getgrouplist(user, pw.pw_gid), pw.pw_dir
+
+
+def ask_namer(cmd: str, rows: str, c: Conf) -> tuple[dict[int, What], str]:
+    """The names NAMERS command CMD gives, run by /bin/sh as NAMER_USER in a clean environment,
+    its processes killed after NAMER_TO; and what it did, said in a few words."""
+    user = c.namer_user or pwd.getpwuid(os.geteuid()).pw_name
+    uid, gid, groups, home = namer_user_ids(user)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "USER": user, "LOGNAME": user}
+    try:
+        p = subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env, text=True, start_new_session=True, cwd="/",
+                             user=uid, group=gid, extra_groups=groups)
+    except OSError as e:
+        return {}, f"cannot run: {e.strerror}"
+    try:
+        o, e = p.communicate(rows, timeout=c.namer_to)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return {}, f"over {dur_word(c.namer_to)}: killed, its processes named by program and user"
+    names: dict[int, What] = {}
+    for line in o.splitlines():
+        m = re.fullmatch(r"(\d+)\t([a-z][a-z-]*)\t(.+)", line.strip("\n"))
+        if m:
+            names.setdefault(int(m.group(1)), What(m.group(3).strip(), m.group(2)))
+    if p.returncode != 0:
+        first = (e.strip().splitlines() or ["no message"])[0]
+        return names, f"rc {p.returncode}: {first[:120]}"
+    return names, f"named {len(names)}"
+
+
+def whats(rows: list[Proc], c: Conf) -> tuple[dict[int, What], tuple[tuple[str, str], ...]]:
+    """Each process's what: the first NAMERS command to name it, else its program and user."""
+    feed = "".join(json.dumps({"pid": p.pid, "ppid": p.ppid, "user": p.user, "start": p.start,
+                               "command": p.command}) + "\n" for p in rows)
+    named: dict[int, What] = {}
+    said: list[tuple[str, str]] = []
+    for cmd in c.namers:
+        got, how = ask_namer(cmd, feed, c)
+        dbg(f"namer {cmd!r}: {how}")
+        said.append((cmd, how))
+        for pid, w in got.items():
+            named.setdefault(pid, w)
+    return {p.pid: named.get(p.pid) or name_of(p) for p in rows}, tuple(said)
+
+
+# ---------------------------------------------------------------------------
+# the collector
+
+def volume_of(command: str, cwd: str, mounts: Iterable[str]) -> str | None:
+    """The mounted volume a process works on: the longest mount point that is a path prefix, by whole
+    components, of an absolute path among its arguments; when that is only /, its working
+    directory's when that is longer. (argv[0] is the program, not what it works on.)"""
+    def on(path: str) -> str | None:
+        best: str | None = None
+        for mp in mounts:
+            if (path == mp or path.startswith(mp.rstrip("/") + "/")) and (best is None or len(mp) > len(best)):
+                best = mp
+        return best
+    found = [v for a in command.split()[1:] if a.startswith("/") and (v := on(a))]
+    arg = max(found, key=len) if found else None
+    here = on(cwd) if cwd.startswith("/") else None
+    if arg is None or (arg == "/" and here is not None and len(here) > 1):
+        return here or arg
+    return arg
+
+
+@dataclass(frozen=True)
+class Seen:
+    """What the last look counted for one process."""
+    start: float
+    ppid: int
+    cpu: float                              # own + ended children's, then
+    read: int
+    written: int
+
+
+@dataclass(frozen=True)
+class LoadState:
+    """The last look: per pid what it counted, the host's ticks, the disks' totals, each volume's disk."""
+    t: float
+    ticks: tuple[int, int]
+    disks: dict[str, tuple[int, int]]
+    procs: dict[int, Seen]
+    disk_of: dict[str, str]                 # "<device> <mount>": disk
+
+
+def state_read(path: str) -> LoadState | None:
+    try:
+        with open(path) as fh:
+            d = jo(json.load(fh))
+        tk = jl(d["ticks"])
+        return LoadState(
+            t=jf(d["t"]), ticks=(ji(tk[0]), ji(tk[1])),
+            disks={k: (ji(jl(v)[0]), ji(jl(v)[1])) for k, v in jo(d["disks"]).items()},
+            procs={int(k): Seen(jf(jl(v)[0]), ji(jl(v)[1]), jf(jl(v)[2]), ji(jl(v)[3]), ji(jl(v)[4]))
+                   for k, v in jo(d["procs"]).items()},
+            disk_of={k: js(v) for k, v in jo(d["disk_of"]).items()})
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        warn(f"{path} not read ({e}): this look is a first one")
+        return None
+
+
+def state_write(path: str, s: LoadState) -> None:
+    d = {"t": s.t, "ticks": list(s.ticks), "disks": {k: list(v) for k, v in s.disks.items()},
+         "procs": {str(k): [v.start, v.ppid, round(v.cpu, 4), v.read, v.written] for k, v in s.procs.items()},
+         "disk_of": s.disk_of}
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(d, fh, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def listings_start(src: LoadSource, paths: list[str]) -> Callable[[], tuple[dict[str, float | None], list[str]]]:
+    """Each PATH listed in a thread of its own, timed; the function returned waits for them up to
+    list_to in all and gives each time (None: not back) and the paths the system refused."""
+    times: dict[str, float] = {}
+    refused: list[str] = []
+
+    def one(path: str) -> None:
+        t0 = time.monotonic()
+        try:
+            src.listing(path)
+        except PermissionError:
+            refused.append(path)
+            return
+        except OSError:
+            pass                            # gone or unreadable: the time the answer took still counts
+        times[path] = time.monotonic() - t0
+    ths = [threading.Thread(target=one, args=(p,), daemon=True) for p in paths]
+    for th in ths:
+        th.start()
+    end = time.monotonic() + list_to
+
+    def finish() -> tuple[dict[str, float | None], list[str]]:
+        for th in ths:
+            th.join(max(0.0, end - time.monotonic()))
+        return ({p: (round(times[p], 2) if p in times else None) for p in paths if p not in refused},
+                sorted(refused))
+    return finish
+
+
+def commonest(items: Iterable[str]) -> str:
+    got = Counter(x for x in items if x)
+    return got.most_common(1)[0][0] if got else ""
+
+
+def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> tuple[LoadRecord, LoadState]:
+    """What happened since PREV, the last look's state (None: the first look, which records the
+    machine's figures and no what)."""
+    mounts = src.mounts()
+    points = [m for _, m in mounts]
+    finish = listings_start(src, list(dict.fromkeys(points + list(c.volumes))))
+    t = src.now()
+    me = os.getpid()
+    rows = [p for p in src.procs() if p.pid != me and p.ppid != me]
+    by_pid = {p.pid: p for p in rows}
+    ticks, cores, load = src.ticks(), src.cores(), src.loadavg()
+    level, swap = src.memory()
+    threads = src.threads()
+    totals = src.disks()
+    disk_of = dict(prev.disk_of) if prev else {}
+    for dev, mp in mounts:
+        if f"{dev} {mp}" not in disk_of:
+            disk_of[f"{dev} {mp}"] = src.disk_of(dev, mp)
+    mount_disk = {mp: disk_of[f"{dev} {mp}"] for dev, mp in mounts}
+    seen = {p.pid: Seen(p.start, p.ppid, p.cpu + p.child_cpu, p.read, p.written) for p in rows}
+    state = LoadState(t, ticks, totals, seen, disk_of)
+    span = t - prev.t if prev else 0.0
+    if prev is None or span <= 0:
+        listings, refused = finish()
+        return LoadRecord(t, 0.0, load, cores, 0.0, level, swap, tuple(sorted(listings.items())), tuple(refused),
+                          (), (), tuple(sorted(threads.items())), (), 0, (), ()), state
+    names, said = whats(rows, c)
+
+    def same(pid: int, old: Seen) -> bool:
+        p = by_pid.get(pid)
+        return p is not None and abs(p.start - old.start) < 1.5     # ps's start is to the second
+
+    cpu: defaultdict[str, float] = defaultdict(float)
+    io: dict[int, tuple[int, int]] = {}
+    ucpu: defaultdict[str, float] = defaultdict(float)
+    for p in rows:
+        old = prev.procs.get(p.pid)
+        known = old is not None and same(p.pid, old)
+        rise = max(0.0, p.cpu + p.child_cpu - old.cpu) if old is not None and known else p.cpu + p.child_cpu
+        cpu[names[p.pid].name] += rise
+        ucpu[p.user] += rise
+        io[p.pid] = ((max(0, p.read - old.read), max(0, p.written - old.written)) if old is not None and known
+                     else (p.read, p.written))
+    for pid, old in prev.procs.items():
+        if same(pid, old):
+            continue
+        parent = prev.procs.get(old.ppid)
+        if parent is not None and same(old.ppid, parent):
+            # the parent reaped it: its rise holds the child's whole CPU, of which OLD.cpu was counted already
+            cpu[names[old.ppid].name] -= old.cpu
+    for k in cpu:
+        cpu[k] = max(0.0, cpu[k])
+    d_busy, d_all = ticks[0] - prev.ticks[0], ticks[1] - prev.ticks[1]
+    busy = span * cores * d_busy / d_all if d_all > 0 and d_busy >= 0 else 0.0
+    charged = sum(cpu.values())
+
+    def parent_cmd(p: Proc) -> str:
+        q = by_pid.get(p.ppid)
+        return q.command if q else ""
+
+    groups: dict[str, list[Proc]] = {}
+    for p in rows:
+        groups.setdefault(names[p.pid].name, []).append(p)
+    vol = {p.pid: volume_of(p.command, p.cwd, points) for p in rows}
+    by_disk: dict[str, Counter[str]] = {}
+    for p in rows:
+        v = vol[p.pid]
+        d = mount_disk.get(v, "") if v else ""
+        if d and sum(io[p.pid]):
+            # an approximation: a process's bytes go to its volume's disk, wherever they really went
+            by_disk.setdefault(d, Counter())[names[p.pid].name] += sum(io[p.pid])
+    rows_w: list[WhatRow] = []
+    for name, ps_ in groups.items():
+        command = commonest(p.command[:COMMAND_MAX] for p in ps_)
+        with_cmd = [p for p in ps_ if p.command[:COMMAND_MAX] == command]
+        parent = commonest(parent_cmd(p)[:COMMAND_MAX] for p in with_cmd)
+        grand = ""
+        if parent and INTERP.fullmatch(os.path.basename(parent.split()[0]).lstrip("-")):
+            grand = commonest(parent_cmd(by_pid[p.ppid])[:COMMAND_MAX] for p in with_cmd
+                              if p.ppid in by_pid and by_pid[p.ppid].command[:COMMAND_MAX] == parent)
+        rows_w.append(WhatRow(
+            name, names[ps_[0].pid].kind, round(cpu[name], 3), sum(p.mem for p in ps_), len(ps_),
+            sum(io[p.pid][0] for p in ps_), sum(io[p.pid][1] for p in ps_), min(p.start for p in ps_),
+            sum(p.state.startswith("U") for p in ps_), sum(p.state.startswith("R") for p in ps_),
+            command, parent, grand))
+    rows_w.append(WhatRow("not seen", "none", round(max(0.0, busy - charged), 3), 0, 0, 0, 0, 0.0, 0, 0, "", "", ""))
+    rows_w.sort(key=lambda w: -w.cpu)
+
+    def parents(p: Proc) -> tuple[str, ...]:
+        got: list[str] = []
+        q = by_pid.get(p.ppid)
+        while q is not None and len(got) < 12:
+            got.append(program(q.command))
+            q = by_pid.get(q.ppid) if q.pid > 1 else None
+        return tuple(got)
+    active = [p for p in rows if p.state[:1] in ("R", "U")]
+    waiters = [Waiter(p.pid, p.ppid, p.user, p.start, "R" if p.state.startswith("R") else "U", p.wchan,
+                      p.command[:COMMAND_MAX], names[p.pid].name, vol[p.pid], parents(p)) for p in active]
+    users: dict[str, list[Proc]] = {}
+    for p in rows:
+        users.setdefault(p.user, []).append(p)
+    disks: list[Disk] = []
+    for d in sorted(set(mount_disk.values()) - {""}):
+        if d not in totals:
+            continue
+        old = prev.disks.get(d, totals[d])
+        label = ",".join(os.path.basename(mp) or "/" for mp, dd in mount_disk.items() if dd == d)
+        disks.append(Disk(d, label, max(0, totals[d][0] - old[0]), max(0, totals[d][1] - old[1]),
+                          tuple(by_disk.get(d, Counter[str]()).most_common(3))))
+    listings, refused = finish()
+    rec = LoadRecord(
+        t, round(span, 2), load, cores, round(busy, 2), level, round(swap, 2), tuple(sorted(listings.items())),
+        tuple(refused), tuple(disks), tuple(rows_w), tuple(sorted(threads.items())),
+        tuple(waiters[:WAITERS_MAX]), max(0, len(waiters) - WAITERS_MAX),
+        tuple(sorted((UserRow(u, len(ps_), round(ucpu[u], 3), sum(p.state[:1] in ("R", "U") for p in ps_))
+                      for u, ps_ in users.items()), key=lambda x: -x.procs)),
+        said)
+    return rec, state
+
+
+def needs_root(cmd: str) -> None:
+    if not is_root():
+        err("017", f"needs root -- rerun under sudo: sudo {cmd}")
+
+
+def cmd_collect(c: Conf) -> int:
+    """One look, appended to today's records, under the lock <records>/collect.lock."""
+    needs_root(f"{NAME} collect")
+    if c.namers and c.namer_user in ("", "root"):
+        err("018", f"NAMER_USER is {'root' if c.namer_user else 'empty'} while NAMERS is set -- root would run a "
+                   f"user's command as root; set NAMER_USER to the user the namers run as ({', '.join(c.files)})")
+    os.makedirs(c.records, mode=0o755, exist_ok=True)
+    lock = os.path.join(c.records, "collect.lock")
+    try:
+        os.mkdir(lock)
+    except FileExistsError:
+        age = time.time() - os.path.getmtime(lock)
+        if age < max(300, 5 * c.every):
+            out(f" >>> load: another collector runs (its lock {age:.0f} s old) -- this one ends")
+            return 0
+        warn(f"{lock}: left {age:.0f} s ago by a collector that did not end -- taken over")
+    t0 = time.monotonic()
+    try:
+        PHASE[0] = "looking"
+        state_path = os.path.join(c.records, "last.json")
+        rec, state = load_look(source(), c, state_read(state_path))
+        PHASE[0] = "storing the record"
+        load_store(c.records, rec, c.keep)
+        state_write(state_path, state)
+    finally:
+        os.rmdir(lock)
+    for path in rec.refused:
+        warn(f"{path}: listing refused by macOS -- its time is not recorded")
+    failed = [f"namer '{cmd}': {how}" for cmd, how in rec.namers if not how.startswith("named")]
+    for f in failed:
+        warn(f)
+    if rec.span == 0:
+        out(f" >>> load: {hm(rec.t)} recorded -- load {fmt_load(rec.load[0])}, the first look: the machine's figures, "
+            f"no what, {time.monotonic() - t0:.2f} s")
+    else:
+        out(f" >>> load: {hm(rec.t)} recorded -- load {fmt_load(rec.load[0])}, busy {pct(busy_share(rec))}, "
+            f"{len(rec.whats) - 1} what{'' if len(rec.whats) == 2 else 's'}, {time.monotonic() - t0:.2f} s" + "".join(f"; {f}" for f in failed))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# --install, namer add
+
+def write_file(path: str, data: bytes, why: str) -> bool:
+    """Write only when it differs; temp file + rename. True when it changed."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read() == data:
+                return False
+    except FileNotFoundError:
+        pass
+    out(f"    > {path} ({why})")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    return True
+
+
+def launchd_load(domain: str, label: str, path: str, changed: bool) -> bool:
+    """Load PATH's job, reloading it when its file CHANGED; True when launchd was told anything."""
+    loaded = run(["launchctl", "print", f"{domain}/{label}"]).returncode == 0
+    if loaded and not changed:
+        return False
+    if loaded:
+        out(f"    > launchctl bootout {domain}/{label} (its file changed)")
+        run(["launchctl", "bootout", f"{domain}/{label}"])
+        # launchd lets go of it a moment AFTER bootout returns; a bootstrap
+        # before that fails with rc 5 and leaves the service unloaded
+        end = time.time() + 15
+        while time.time() < end and run(["launchctl", "print", f"{domain}/{label}"]).returncode == 0:
+            time.sleep(0.5)
+    out(f"    > launchctl bootstrap {domain} {path}")
+    p = run(["launchctl", "bootstrap", domain, path])
+    if p.returncode != 0:
+        err("019", f"launchctl bootstrap {domain} {path} failed [rc {p.returncode}]: {p.stderr.strip()}")
+    return True
+
+
+def trash(path: str) -> None:
+    """PATH into the trash, recoverable: `trash` when there is one, else ~/.Trash."""
+    t = shutil.which("trash")
+    if t and run([t, path]).returncode == 0:
+        return
+    d = os.path.expanduser("~/.Trash")
+    os.makedirs(d, exist_ok=True)
+    os.replace(path, os.path.join(d, f"{os.path.basename(path)}.{time.strftime('%Y%m%d-%H%M%S')}"))
+
+
+def cmd_install(c: Conf) -> int:
+    """The collector's LaunchDaemon (StartInterval EVERY; 0 removes it) and the records' folder."""
+    needs_root(f"{NAME} --install")
+    path = os.path.join(launchd_dir, f"{LABEL}.plist")
+    out(f" >>> {NAME} --install: the collector, as root, every {dur_word(c.every) if c.every else '0 (none)'}")
+    did = False
+    if c.every == 0:
+        if run(["launchctl", "print", f"system/{LABEL}"]).returncode == 0:
+            out(f"    > launchctl bootout system/{LABEL} (EVERY = 0)")
+            run(["launchctl", "bootout", f"system/{LABEL}"])
+            did = True
+        if os.path.lexists(path):
+            out(f"    > {path} into the trash (EVERY = 0)")
+            trash(path)
+            did = True
+    else:
+        for d, mode in ((c.records, 0o755), (c.logs, 0o755)):
+            if not os.path.isdir(d):
+                out(f"    > {d} (made, mode {mode:o})")
+                os.makedirs(d, mode=mode)
+                did = True
+            if os.stat(d).st_mode & 0o777 != mode:
+                out(f"    > {d} (mode {mode:o}: every user reads the records)")
+                os.chmod(d, mode)
+                did = True
+        data = plistlib.dumps({
+            "Label": LABEL, "ProgramArguments": [os.path.abspath(__file__), "collect"],
+            "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            "StartInterval": c.every, "RunAtLoad": True,
+            "StandardOutPath": "/dev/null", "StandardErrorPath": os.path.join(c.logs, "collect.log")})
+        changed = write_file(path, data, f"StartInterval {c.every} s")
+        did = launchd_load("system", LABEL, path, changed) or changed or did
+    out(f" >>> {NAME} --install: {'done' if did else 'nothing to change'} -- records in {c.records}")
+    return 0
+
+
+def norm_cmd(x: str) -> str:
+    """A command as the shell splits it: another spacing is the same command."""
+    try:
+        return " ".join(shlex.split(x))
+    except ValueError:
+        return " ".join(x.split())
+
+
+def set_key(text: str, key: str, value: str) -> str:
+    """TEXT with KEY="VALUE": its line(s) replaced, else one appended."""
+    for m in ASSIGN.finditer(text):
+        if m.group(1) == key:
+            return f'{text[:m.start()]}{key}="{value}"{text[m.end():]}'
+    return f'{text}{"" if not text or text.endswith(chr(10)) else chr(10)}{key}="{value}"\n'
+
+
+def cmd_namer_add(c: Conf, words: list[str]) -> int:
+    """COMMAND into NAMERS of the LOCAL config, once; NAMER_USER set there to the root shell's user
+    when it is empty."""
+    cmd = " ".join(words).strip()
+    if not cmd:
+        err("020", f"namer add needs a <COMMAND>: {NAME} namer add 'my-tool load-whats'")
+    needs_root(f"{NAME} namer add {shlex.quote(cmd)}")
+    if re.search(r'["$`\n]', cmd):
+        err("021", f"namer add: '{cmd}' holds a \", $, ` or a newline -- a config value holds none")
+    target = c.local
+    if not target:
+        err("022", f"namer add: no LOCAL config to write -- neither ${CONFIG_ENV} nor the site's CONFIG_LOCAL_DIR "
+                   f"({site_conf}) names one")
+    try:
+        with open(target) as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        text = ""
+    except OSError as e:
+        err("023", f"cannot read {target} ({e.strerror})")
+    have = lines_of(parse_assignments(target, text, "the config is read, never run").get("NAMERS", ""))
+    new = text
+    if not any(norm_cmd(x) == norm_cmd(cmd) for x in have):
+        new = set_key(new, "NAMERS", "\n".join(have + (cmd,)))
+    if not c.namer_user:
+        su = os.environ.get("SUDO_USER", "")
+        if su in ("", "root"):
+            err("024", f"NAMER_USER is empty and the root shell names no user (SUDO_USER) -- set NAMER_USER in "
+                       f"{target} to the user the namers run as")
+        new = set_key(new, "NAMER_USER", su)
+    if new == text:
+        out(f" >>> {NAME} namer add: '{cmd}' is in NAMERS already ({target}) -- nothing to change")
+        return 0
+    write_file(target, new.encode(), f"NAMERS: {cmd}")
+    commit(target, f"{NAME}: namer add '{cmd}' -- a tool's processes named by it")
+    return 0
+
+
+def commit(path: str, msg: str) -> None:
+    """PATH committed where it lies in a git tree: a tool that writes a tracked file commits it."""
+    d = os.path.dirname(os.path.abspath(path))
+    if run(["git", "-C", d, "rev-parse", "--show-toplevel"]).returncode != 0:
+        return
+    p = run(["git", "-C", d, "add", "--", path])
+    if p.returncode == 0:
+        p = run(["git", "-C", d, "commit", "-q", "-m", msg, "--", path])
+    if p.returncode != 0:
+        warn(f"{path} changed but not committed [rc {p.returncode}]: {p.stderr.strip() or p.stdout.strip()} -- "
+             f"git -C {shlex.quote(d)} commit -m {shlex.quote(msg)} -- {shlex.quote(path)}")
+    else:
+        out(f"    > committed: {msg}")
+
+
+# ---------------------------------------------------------------------------
+# the span, and what the view shows
+
+def hm(t: float) -> str:
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+def pct(x: float) -> str:
+    return f"{x * 100:.0f}%"
+
+
+def fmt_load(x: float) -> str:
+    return f"{x:.0f}" if x >= 100 else f"{x:.1f}"
+
+
+def fmt_bytes(b: float) -> str:
+    if b <= 0:
+        return "-"
+    if b >= 1e8:
+        return f"{b / 1e9:.1f} G"
+    return f"{b / 1e6:.0f} M" if b >= 1e6 else f"{b / 1e3:.0f} K"
+
+
+def fmt_age(s: float) -> str:
+    n = max(0, int(s))
+    if n < 3600:
+        return f"{n // 60}:{n % 60:02d}"
+    if n < 86400:
+        return f"{n // 3600}h{n % 3600 // 60:02d}m"
+    return f"{n // 86400}d{n % 86400 // 3600}h"
+
+
+def cut(s: str, n: int) -> str:
+    return s if len(s) <= n else s[:max(0, n - 2)] + ".."
+
+
+def said_listing(path: str, secs: float | None, short: bool) -> str:
+    name = (os.path.basename(path.rstrip("/")) or "/") if short else path
+    if secs is None:
+        return f"{name} over {list_to:.0f} s"
+    return f"{name} {secs:.1f} s" if secs >= 1 else f"{name} under 1 s"
+
+
+def busy_share(r: LoadRecord) -> float:
+    return r.busy / (r.span * r.cores) if r.span > 0 and r.cores > 0 else 0.0
+
+
+def share_of(w: WhatRow, r: LoadRecord) -> float:
+    """W's share of the machine in R: its CPU over every core of R's span."""
+    return w.cpu / (r.span * r.cores) if r.span > 0 and r.cores > 0 else 0.0
+
+
+def what_load(w: WhatRow, r: LoadRecord) -> float:
+    """The load a what made: the cores it kept busy, plus its processes in disk wait."""
+    return (w.cpu / r.span if r.span > 0 else 0.0) + w.waiting
+
+
+def st(r: LoadRecord, state: str) -> int:
+    return dict(r.states).get(state, 0)
+
+
+@dataclass(frozen=True)
+class Span:
+    start: float
+    end: float
+    ends_now: bool
+    label: str
+
+
+SIZES: Final = (60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 86400)
+ROWS_MAX: Final = 30
+
+
+def bucket_size(seconds: float) -> int:
+    """The smallest row size that gives ROWS_MAX rows at most."""
+    return next((s for s in SIZES if -(-seconds // s) <= ROWS_MAX), SIZES[-1])
+
+
+def bucket_key(t: float, size: int) -> int:
+    return (int(t) + time.localtime(t).tm_gmtoff) // size
+
+
+def ceil_local(t: float, size: int) -> float:
+    off = time.localtime(t).tm_gmtoff
+    return float(-(-(int(t) + off) // size) * size - off)
+
+
+def at_local(day: str, h: int, m: int) -> float:
+    return time.mktime(time.strptime(f"{day} {h:02d}:{m:02d}", "%Y-%m-%d %H:%M"))
+
+
+DUR: Final = re.compile(r"(\d+)([mhd])")
+DAY: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
+HHMM: Final = re.compile(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})")
+
+
+def load_span(words: list[str], now: float, default: str) -> tuple[Span, list[str]]:
+    """The span the words name -- 6h, 2d, a day, <HH:MM>-<HH:MM> alone (today) or after a day; none:
+    DEFAULT -- and the words left, the <WHAT>. A span that ends now starts on a row's border, so its
+    rows are never one more than ROWS_MAX."""
+    span: Span | None = None
+    day = ""
+    rest: list[str] = []
+    for w in words:
+        hhmm = HHMM.fullmatch(w)
+        if span is None and not day and DUR.fullmatch(w):
+            span = dur_span(w, now)
+        elif span is None and not day and DAY.fullmatch(w):
+            try:
+                datetime.date.fromisoformat(w)
+            except ValueError:
+                err("025", f"'{w}': no such day")
+            day = w
+        elif span is None and hhmm:
+            span = range_span(day or time.strftime("%Y-%m-%d", time.localtime(now)), hhmm)
+        else:
+            rest.append(w)
+    if span is None:
+        span = Span(at_local(day, 0, 0), at_local(day_add(day, 1), 0, 0), False, day) if day else dur_span(default, now)
+    return span, rest
+
+
+def dur_span(word: str, now: float) -> Span:
+    m = DUR.fullmatch(word)
+    assert m is not None
+    secs = int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    if secs == 0:
+        err("026", f"'{word}': a span of nothing -- 30m, 6h, 2d")
+    return Span(ceil_local(now - secs, bucket_size(secs)), now, True, f"the past {m.group(1)} {m.group(2)}")
+
+
+def range_span(day: str, m: re.Match[str]) -> Span:
+    h1, m1, h2, m2 = (int(x) for x in m.groups())
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+        err("027", f"'{m.group(0)}': no such time -- <HH:MM>-<HH:MM>, 00:00 to 23:59")
+    start, end = at_local(day, h1, m1), at_local(day, h2, m2)
+    label = f"{day} {h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}"
+    if end < start:                         # an end before its start is the next day's
+        nxt = day_add(day, 1)
+        end = at_local(nxt, h2, m2)
+        label = f"{day} {h1:02d}:{m1:02d} to {nxt[5:]} {h2:02d}:{m2:02d}"
+    return Span(start, end + 60, False, label)
+
+
+def slots(span: Span, every: int, now: float) -> int:
+    return max(1, int((min(span.end, now) - span.start) // every))
+
+
+def records_of(n: int, m: int) -> str:
+    return f"{n} records of {m}" if n < m else f"{n} records"
+
+
+def missing_line(records: list[LoadRecord], span: Span, every: int, now: float) -> list[str]:
+    n = slots(span, every, now)
+    have = {int((r.t - span.start) // every) for r in records}
+    miss = [i for i in range(n) if i not in have]
+    if not miss:
+        return []
+    times = ", ".join(hm(span.start + i * every) for i in miss[:5]) + (f" and {len(miss) - 5} more" if len(miss) > 5 else "")
+    unit = "minutes" if every == 60 else f"looks of {dur_word(every)}"
+    return [f"{n - len(miss)} of {n} {unit} recorded: none at {times} (collector not started)"]
+
+
+Verdict = Literal["disks", "cpu", "neither"]
+VERDICT_SAID: Final[dict[str, str]] = {"disks": "waiting on disks, not CPU", "cpu": "more to run than cores",
+                                       "neither": ""}
+
+
+def verdict(running: int, waiting: int, cores: int) -> Verdict:
+    """The one place that decides what a load is made of: more waiting than running is disks; more
+    running than cores is CPU; else neither, said as the two counts alone."""
+    if waiting > running:
+        return "disks"
+    if running > cores:
+        return "cpu"
+    return "neither"
+
+
+def counts(r: LoadRecord) -> str:
+    return (f"{st(r, 'R')} running (R), {st(r, 'U')} in disk wait (U); {r.cores} cores, "
+            f"busy {pct(busy_share(r)) if r.span > 0 else '-'}")
+
+
+def chain(w: WhatRow) -> str:
+    return "".join(f" < {display(x)}" for x in (w.parent, w.grandparent) if x)
+
+
+def load_now(r: LoadRecord, now: float, every: int, host: str, width: int) -> list[str]:
+    """The `now` block, from the newest record R; one line saying so when R is older than two EVERY."""
+    if now - r.t > 2 * max(every, 60):
+        return [f" >>> load on {host}: no record since {time.strftime('%Y-%m-%d %H:%M', time.localtime(r.t))} "
+                f"({fmt_age(now - r.t)} ago) -- the collector is not running (EVERY = {dur_word(every) if every else '0'})"]
+    v = verdict(st(r, "R"), st(r, "U"), r.cores)
+    lines = [f" >>> load on {host}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(r.t))}: {fmt_load(r.load[0])}"
+             + (f" -- {VERDICT_SAID[v]}" if v != "neither" else ""),
+             f"now  {counts(r)}"]
+    top = sorted((w for w in r.whats if what_load(w, r) > 0.05), key=lambda w: -what_load(w, r))[:5]
+    for w in top:
+        n = f"{w.waiting:>3} waiting" if w.waiting else (f"{w.running:>3} running" if w.running else f"{w.procs:>3} procs  ")
+        head = f"     {cut(w.name, 20):<20} {n} {pct(share_of(w, r)):>4} CPU  "
+        lines.append(head + cut(display(w.command), max(10, width - len(head))))
+        if chain(w):
+            lines.append(cut("       " + chain(w).lstrip(), width))     # under the name: the chain is the clue, keep it whole
+    listed = [said_listing(p, s, False) for p, s in r.listings] + [f"{p} refused" for p in r.refused]
+    if listed:
+        lines.append("     " + ", ".join(listed))
+    lines += [f"     namer '{cmd}': {how}" for cmd, how in r.namers if not how.startswith("named")]
+    return lines
+
+
+def slowest(rs: Sequence[LoadRecord], paths: Callable[[str], bool] = lambda p: True) -> tuple[str, float | None, float] | None:
+    """The slowest listing over 1 s among RS -- (path, secs, when); None (not back) counts slowest."""
+    best: tuple[str, float | None, float] | None = None
+    for r in rs:
+        for p, s in r.listings:
+            if not paths(p) or (s is not None and s < 1):
+                continue
+            if best is None or (best[1] is not None and (s is None or s > best[1])):
+                best = (p, s, r.t)
+    return best
+
+
+def matches(name: str, what: str) -> bool:
+    return what.lower() in name.lower()
+
+
+def load_view(records: list[LoadRecord], span: Span, what: str, verbose: bool, width: int, every: int,
+              earlier: Callable[[float], list[LoadRecord]]) -> list[str]:
+    """Pure, records in, lines out: the timeline's rows, the ranking, the disks."""
+    return (timeline(records, span, what, verbose, every) + [""] + ranking(records, what, verbose, earlier, width)
+            + disks_block(records))
+
+
+def timeline(records: list[LoadRecord], span: Span, what: str, verbose: bool, every: int) -> list[str]:
+    size = bucket_size(span.end - span.start)
+    many = size > max(every, 60)
+    groups: dict[int, list[LoadRecord]] = {}
+    for r in records:
+        groups.setdefault(bucket_key(r.t, size), []).append(r)
+    fmt = "%m-%d" if size >= 86400 else ("%m-%d %H:%M" if span.end - span.start > 86400 else "%H:%M")
+    lw = len(time.strftime(fmt, time.localtime(records[0].t))) if records else 5
+    load_h = "load avg/peak" if many else "load"
+    tail = "  share  CPU-s    mem   disk" if what else "  the most                    "
+    lines = [f"{'time':<{lw}}  {load_h:>{13 if many else 5}}  busy  wait{tail}  slow listing"
+             + ("  mem  swap" if verbose else "")]
+    for k in sorted(groups):
+        rs = groups[k]
+        loads = [r.load[0] for r in rs]
+        load = f"{fmt_load(sum(loads) / len(loads)):>5} / {fmt_load(max(loads)):>5}" if many else f"{fmt_load(loads[0]):>5}"
+        machine = sum(r.span * r.cores for r in rs)
+        busy = pct(sum(r.busy for r in rs) / machine) if machine else "-"
+        row = f"{time.strftime(fmt, time.localtime(k * size - time.localtime(rs[0].t).tm_gmtoff)):<{lw}}  {load:>{13 if many else 5}}  {busy:>4}  {max(st(r, 'U') for r in rs):>4}"
+        if what:
+            mine = [(w, r) for r in rs for w in r.whats if matches(w.name, what)]
+            cpu = sum(w.cpu for w, _ in mine)
+            mem = max((w.mem for w, _ in mine), default=0)
+            disk = sum(w.read + w.written for w, _ in mine)
+            row += f"  {pct(cpu / machine) if machine else '-':>5}  {cpu:>5.0f}  {fmt_bytes(mem):>5}  {fmt_bytes(disk):>5}"
+        else:
+            loadw: defaultdict[str, float] = defaultdict(float)
+            for r in rs:
+                for w in r.whats:
+                    loadw[w.name] += what_load(w, r)
+            total = sum(loadw.values())
+            top = sorted(loadw.items(), key=lambda kv: -kv[1])[:1]
+            row += (f"  {cut(top[0][0], 22):<22} {pct(top[0][1] / total):>4}" if top and total > 0 else f"  {'':<27}")
+        slow = slowest(rs)
+        row += f"  {said_listing(slow[0], slow[1], True)}" if slow else ""
+        failed = sorted({cmd for r in rs for cmd, how in r.namers if not how.startswith("named")})
+        row += "".join(f"  namer failed: {cmd}" for cmd in failed)
+        if verbose:
+            row += f"  {max(r.mem_level for r in rs):>3}  {max(r.swap for r in rs):>4.1f} G"
+        lines.append(row.rstrip())
+    return lines
+
+
+def since(name: str, records: list[LoadRecord], earlier: Callable[[float], list[LoadRecord]]) -> float | None:
+    """The start of the last unbroken run of records in which NAME is above 1% -- going back before
+    the span (EARLIER: the records before a time) while the run lasts."""
+    def above(r: LoadRecord) -> bool:
+        return any(w.name == name and share_of(w, r) > 0.01 for w in r.whats)
+    last = next((i for i in range(len(records) - 1, -1, -1) if above(records[i])), -1)
+    if last < 0:
+        return None
+    t = records[last].t
+    chunk = records[:last]
+    while True:
+        for r in reversed(chunk):
+            if not above(r):
+                return t
+            t = r.t
+        chunk = earlier(t)
+        if not chunk:
+            return t
+
+
+@dataclass
+class Rank:
+    name: str
+    cpu: float = 0.0
+    mem: int = 0
+    disk: int = 0
+    peak: float = 0.0
+    peak_t: float = 0.0
+
+
+def ranking(records: list[LoadRecord], what: str, verbose: bool, earlier: Callable[[float], list[LoadRecord]],
+            width: int) -> list[str]:
+    machine = sum(r.span * r.cores for r in records)
+    ranks: dict[str, Rank] = {}
+    for r in records:
+        for w in r.whats:
+            if what and not matches(w.name, what):
+                continue
+            k = ranks.setdefault(w.name, Rank(w.name))
+            k.cpu += w.cpu
+            k.mem = max(k.mem, w.mem)
+            k.disk += w.read + w.written
+            if share_of(w, r) > k.peak:
+                k.peak, k.peak_t = share_of(w, r), r.t
+    if not ranks:
+        return [f"no what's name holds '{what}' in this span"] if what else []
+    end_day = time.localtime(records[-1].t)[:3]
+
+    def row(k: Rank) -> str:
+        s = since(k.name, records, earlier) if k.name != "not seen" else None
+        when = "" if s is None else (hm(s) if time.localtime(s)[:3] == end_day else time.strftime("%b %d", time.localtime(s)))
+        return (f"{cut(k.name, 26):<26} {pct(k.cpu / machine) if machine else '-':>5} {pct(k.peak):>4} "
+                f"{hm(k.peak_t) if k.peak else '':<5}  {when:>6} {k.cpu:>6.0f} {fmt_bytes(k.mem):>6} {fmt_bytes(k.disk):>6}")
+    order = sorted((k for k in ranks.values() if k.name != "not seen"), key=lambda k: -k.cpu)
+    shown = [k for k in order if verbose or (machine and k.cpu / machine >= 0.01)]
+    rest = [k for k in order if k not in shown]
+    lines = [f"{'what':<26} {'avg':>5} {'peak':>4} {'at':<5}  {'since':>6} {'CPU-s':>6} {'mem':>6} {'disk':>6}"]
+    lines += [row(k) for k in shown]
+    if "not seen" in ranks:
+        lines.append(row(ranks["not seen"]).rstrip())
+    if rest:
+        lines.append(f"{cut(f'{len(rest)} more under 1%: -V', 26):<26} {pct(sum(k.cpu for k in rest) / machine) if machine else '-':>5}")
+    return lines
+
+
+def disks_block(records: list[LoadRecord]) -> list[str]:
+    secs = sum(r.span for r in records)
+    acc: dict[str, tuple[str, int, int, Counter[str]]] = {}
+    for r in records:
+        for d in r.disks:
+            label, rd, wr, by = acc.get(d.disk, (d.label, 0, 0, Counter[str]()))
+            by.update(dict(d.by))
+            acc[d.disk] = (d.label or label, rd + d.read, wr + d.written, by)
+    rows: list[str] = []
+    for disk, (label, rd, wr, by) in sorted(acc.items(), key=lambda x: -(x[1][1] + x[1][2])):
+        if not secs or max(rd, wr) / secs <= 1e6:
+            continue
+        top = by.most_common(1)
+        rows.append(f"{disk:<6} {cut(label, 16):<16} {rd / secs / 1e6:>4.0f} MB/s {wr / secs / 1e6:>5.0f} MB/s"
+                    + (f"  {top[0][0]} {pct(top[0][1] / (rd + wr))}" if top and rd + wr else ""))
+    return (["", f"{'disk':<6} {'':<16} {'read':>9} {'written':>10}  the most of it"] + rows) if rows else []
+
+
+# ---------------------------------------------------------------------------
+# explain
+
+@dataclass
+class Group:
+    key: tuple[str, str, str, str]          # program, user, what, volume
+    commands: set[str]
+    most: int = 0
+    at: float = 0.0
+    minutes: int = 0
+    oldest: float = 0.0
+
+
+def shared(cmds: Iterable[str]) -> str:
+    """The words the commands share, `...` where they differ: `doveadm fetch ... mailbox ai`."""
+    split = [c.split() for c in sorted(cmds)]
+    if not split:
+        return ""
+    n = min(len(s) for s in split)
+    got: list[str] = []
+    for i in range(n):
+        w = split[0][i] if len({s[i] for s in split}) == 1 else "..."
+        if not (w == "..." and got and got[-1] == "..."):
+            got.append(w)
+    if any(len(s) > n for s in split) and (not got or got[-1] != "..."):
+        got.append("...")
+    return " ".join(got)
+
+
+def load_explain(records: list[LoadRecord], label: str, host: str, verbose: bool, width: int,
+                 count: str) -> list[str]:
+    """Pure: why the load was what it was -- the verdict at the peak with both counts, the commands
+    that ran or waited grouped, the volumes, the old ones, the users; -V each process of the peak."""
+    peak = max(records, key=lambda r: r.load[0])
+    lo, hi = min(r.load[0] for r in records), max(r.load[0] for r in records)
+    v = verdict(st(peak, "R"), st(peak, "U"), peak.cores)
+    more = sum(st(r, "U") > st(r, "R") for r in records)
+    lines = [f" >>> load on {host}, {label}: {count}",
+             f"load {fmt_load(lo)}-{fmt_load(hi)}, at {hm(peak.t)} {fmt_load(peak.load[0])}"
+             + (f": {VERDICT_SAID[v]}" if v != "neither" else ""),
+             f"  at {hm(peak.t)}   {counts(peak)}",
+             f"  the span   more waiting than running in {more} of {len(records)} minutes", ""]
+    groups: dict[tuple[str, str, str, str], Group] = {}
+    vols: dict[str, tuple[int, float]] = {}
+    for r in records:
+        here: Counter[tuple[str, str, str, str]] = Counter()
+        per_vol: Counter[str] = Counter()
+        for w in r.waiters:
+            key = (program(w.command), w.user, w.what, w.volume or "")
+            g = groups.setdefault(key, Group(key, set()))
+            if len(g.commands) < 50:
+                g.commands.add(display(w.command))
+            g.oldest = max(g.oldest, r.t - w.start)
+            here[key] += 1
+            if w.volume:
+                per_vol[w.volume] += 1
+        for key, n in here.items():
+            g = groups[key]
+            g.minutes += 1
+            if n > g.most:
+                g.most, g.at = n, r.t
+        for vol, n in per_vol.items():
+            if n > vols.get(vol, (0, 0.0))[0]:
+                vols[vol] = (n, r.t)
+    order = sorted(groups.values(), key=lambda g: (-g.most, -g.minutes))
+    shown = order if verbose else order[:8]
+    lines.append("most  at     min  oldest  ran or waited")
+    for g in shown:
+        lines.append(f"{g.most:>4}  {hm(g.at)}  {g.minutes:>4}  {fmt_age(g.oldest):>6}  {cut(shared(g.commands), max(20, width - 26))}")
+        lines.append(f"{'':26}{g.key[1]}; {g.key[2]}; {g.key[3] or 'no volume'}")
+    if len(order) > len(shown):
+        lines.append(f"{len(order) - len(shown)} more commands: -V")
+    listed = {p for r in records for p, _ in r.listings}
+    lines += ["", f"{'volume':<20} {'most':>5}  {'at':<5}  its root's slowest listing"]
+    for vol in sorted(set(vols) | listed, key=lambda x: (-vols.get(x, (0, 0.0))[0], x)):
+        n, t = vols.get(vol, (0, 0.0))
+        slow = slowest(records, lambda p, vol=vol: p == vol)
+        said = ("under 1 s" if slow is None else
+                f"{'over ' + format(list_to, '.0f') if slow[1] is None else format(slow[1], '4.1f')} s at {hm(slow[2])}")
+        lines.append(f"{cut(vol, 20):<20} {n:>5}  {hm(t) if n else '-':<5}  {said}")
+    old = sorted((w for w in peak.waiters if peak.t - w.start >= 3600), key=lambda w: w.start)
+    if old:
+        lines += ["", f"older than 1h at {hm(peak.t)}"]
+        lines += [f"{cut(display(w.command), 32):<32}  {w.user}  {fmt_age(peak.t - w.start)}  {w.state}  {w.what}"
+                  for w in old]
+    lines += ["", f"{'user':<12} {'processes':>9} {'CPU':>5}  ran or waited"]
+    lines += [f"{cut(u.user, 12):<12} {u.procs:>9} {pct(u.cpu / (peak.span * peak.cores)) if peak.span else '-':>5}  {u.active:>13}"
+              for u in peak.users]
+    if verbose:
+        lines += ["", f"{'pid':<6} {'ppid':<6} {'user':<10} {'age':<6} s  {'wchan':<7} parents and command"]
+        for w in peak.waiters:
+            lines.append(f"{w.pid:<6} {w.ppid:<6} {cut(w.user, 10):<10} {fmt_age(peak.t - w.start):<6} {w.state}  "
+                         f"{cut(w.wchan, 7):<7} {' > '.join(list(reversed(w.parents)) + [program(w.command)])}")
+            lines.append(f"{'':47}{cut(display(w.command), max(20, width - 47))}")
+        if peak.waiters_more:
+            lines.append(f"{peak.waiters_more} more not kept (a record keeps {WAITERS_MAX})")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# the verbs that read
+
+def width() -> int:
+    return shutil.get_terminal_size((100, 24)).columns
+
+
+def kept(c: Conf) -> str:
+    days = [d for d, _ in day_files(c.records)]
+    return f"kept: {days[0]} to {days[-1]} (KEEP = {c.keep}d)" if days else "none kept"
+
+
+def earlier_of(c: Conf) -> Callable[[float], list[LoadRecord]]:
+    """The records before a time, a day's worth at a time, no further back than KEEP."""
+    cache: dict[float, list[LoadRecord]] = {}
+    floor = now_s() - (c.keep + 1) * 86400
+
+    def earlier(t: float) -> list[LoadRecord]:
+        if t not in cache:
+            start = at_local(day_add(day_of(t), -1), 0, 0)
+            cache[t] = load_records(c.records, start, t)[0] if t > floor else []
+        return cache[t]
+    return earlier
+
+
+def cmd_show(c: Conf, words: list[str]) -> int:
+    """my-load [<SPAN>] [<WHAT>]: now when the span ends now, the timeline, the ranking, the disks."""
+    now = now_s()
+    span, rest = load_span(words, now, "24h")
+    for w in rest:
+        if w.startswith("-"):
+            err("028", f"unknown option '{w}' -- `{NAME} --help`")
+    if not day_files(c.records):
+        no_records(c)
+    every = c.every or 60
+    PHASE[0] = "reading the records"
+    recs, notes = load_records(c.records, span.start, span.end)
+    n = records_of(len(recs), slots(span, every, now))
+    if not recs:
+        out(f" >>> load on {c.host}, {span.label}: 0 records; {kept(c)}")
+        for x in notes:
+            out(x)
+        return 0
+    lines: list[str] = []
+    if span.ends_now:
+        lines += load_now(recs[-1], now, every, c.host, width()) + ["", f"{span.label}: {n}"]
+    else:
+        lines.append(f" >>> load on {c.host}, {span.label}: {n}, {recs[-1].cores} cores")
+    lines += load_view(recs, span, " ".join(rest), OUT.vrb, width(), every, earlier_of(c))
+    tail = missing_line(recs, span, every, now) + notes
+    lines += [""] + tail if tail else []
+    for line in lines:
+        out(line)
+    return 0
+
+
+def cmd_explain(c: Conf, words: list[str]) -> int:
+    """my-load explain [<SPAN>]: why the load was what it was."""
+    now = now_s()
+    span, rest = load_span(words, now, "1h")
+    if rest:
+        err("029", f"explain takes a <SPAN> alone, not: {' '.join(rest)}")
+    if not day_files(c.records):
+        no_records(c)
+    recs, notes = load_records(c.records, span.start, span.end)
+    if not recs:
+        out(f" >>> load on {c.host}, {span.label}: 0 records; {kept(c)}")
+        return 0
+    lines = load_explain(recs, span.label, c.host, OUT.vrb, width(),
+                         records_of(len(recs), slots(span, c.every or 60, now)))
+    tail = missing_line(recs, span, c.every or 60, now) + notes
+    for line in lines + ([""] + tail if tail else []):
+        out(line)
+    return 0
+
+
+def cmd_last(c: Conf) -> int:
+    """The newest record, as its one JSON line."""
+    line = newest_line(c.records)
+    if not line:
+        no_records(c)
+    out(line)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# --version, usage
+
+def build_id() -> str:
+    """A hash of the running file: two installs compare by their --version."""
+    with open(os.path.realpath(__file__), "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()[:12]
+
+
+def version_string() -> str:
+    """The number, whether these bytes ARE that release, and the build id.
+    In the tool's OWN repository (its top is this directory) git counts the
+    commits since the release commit -- the last one that changed the VERSION
+    line, which only `my-rollout release` sets; tags lag, as nothing tags a
+    release. Anywhere else -- a deployed copy, a repository of other projects,
+    whose commits are not this tool's -- the stamped commit answers."""
+    me = os.path.realpath(__file__)
+    here, rel = os.path.dirname(me), os.path.basename(me)
+
+    def git(*a: str) -> str:
+        p = subprocess.run(["git", "-C", here, *a], capture_output=True, text=True)
+        return p.stdout.strip() if p.returncode == 0 else ""
+
+    if shutil.which("git"):
+        top = git("rev-parse", "--show-toplevel")
+        base = git("log", "-n", "1", "--format=%h", "-G", "^VERSION: Final = ", "--", rel) \
+            if top and os.path.realpath(top) == here else ""
+        count = git("rev-list", "--count", f"{base}..HEAD") if base else ""
+        if count.isdigit():
+            n = int(count)
+            if n == 0:
+                return f"{NAME} {VERSION} ({base}: the {VERSION} release commit, build {build_id()})"
+            return (f"{NAME} {VERSION}+{n} ({base}..{git('rev-parse', '--short', 'HEAD')}: {n} commit(s) past "
+                    f"the {VERSION} release, unreleased, build {build_id()})")
+    if SCRIPT_COMMIT:
+        return f"{NAME} {VERSION} (commit {SCRIPT_COMMIT}, build {build_id()})"
+    return f"{NAME} {VERSION} (build {build_id()}, unstamped)"
+
+
+USAGE: Final = """\
+Usage: my-load [-V] [-D] [<SPAN>] [<WHAT>]
+       my-load explain [-V] [-D] [<SPAN>]
+       my-load last
+       my-load collect                  (root; the collector's job)
+       my-load --install                (root)
+       my-load namer add <COMMAND>      (root)
+       my-load --create-config | --version | --run-tests [<FILTER>]
+
+What loads this Mac right now, and what loaded it over <SPAN>
+(default: 24h): a timeline -- load, the machine's busy share, the
+processes in disk wait, the what that carried the most, a slow
+listing -- a ranking per what (average and peak %, since when,
+CPU-s, memory, disk) and the disks. Read from the collector's
+records, a line a minute (EVERY); it starts no ps.
+
+  <SPAN>      6h | 2d | <YYYY-MM-DD> | [<YYYY-MM-DD>] <HH:MM>-<HH:MM>
+              (an end before its start is the next day's)
+  <WHAT>      a part of a what's name: its timeline alone
+  explain     why: waiting on disks or wanting CPU, the commands
+              that ran or waited, their volume, age, what and
+              user, each volume's latency; -V: each process
+  last        the newest record, as its one JSON line (for tools)
+  collect     one measurement appended to today's records
+  --install   sets up the collector's LaunchDaemon (EVERY; 0 removes
+              it) and the records' folder; a second run changes
+              nothing
+  namer add   puts COMMAND into NAMERS in the LOCAL config, once: a
+              second run changes nothing (a tool's --install calls it)
+  -V          also the whats under 1%, memory level and swap
+  -D          debug: each command run, each file read
+
+Exit: 0 shown or done; 1 no records, or an error (ERROR NNN).
+"""
+
+
+# ---------------------------------------------------------------------------
+# main
+
+def internal_error(log_root: str) -> int:
+    """An exception nothing expected: one line on stderr, the trace in a file."""
+    import traceback
+    e = sys.exc_info()[1]
+    d = log_root if os.path.isdir(log_root) else tempfile.gettempdir()
+    path = os.path.join(d, f"{NAME}.trace")
+    try:
+        with open(path, "w") as fh:
+            fh.write(f"{version_string()} while {PHASE[0]}\n")
+            traceback.print_exc(file=fh)
+        where = f"the trace is in {path}"
+    except OSError:
+        where = "the trace could not be written"
+    sys.stderr.write(f"ERROR 030: internal error while {PHASE[0]}: {type(e).__name__}: {e} -- {where}\n")
+    return 1
+
+
+def main(argv: Sequence[str], log_root: str = "") -> int:
+    try:
+        return _main(list(argv))
+    except Err as e:
+        sys.stderr.write(f"ERROR {e.code}: {e.msg}\n")
+        return e.exit_code
+    except KeyboardInterrupt:
+        sys.stderr.write(f"{NAME}: interrupted (Ctrl-C) while {PHASE[0]} -- what was done before stays, "
+                         f"nothing is half-written; run it again to go on\n")
+        return 130
+    except Exception:
+        return internal_error(log_root)
+
+
+VERBS: Final = ("explain", "last", "collect", "namer")
+
+
+def _main(args: list[str]) -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    OUT.vrb = OUT.dbg = False
+    PHASE[0] = "reading the arguments"
+    rest: list[str] = []
+    for a in args:
+        if a == "-V":
+            OUT.vrb = True
+        elif a == "-D":
+            OUT.dbg = True
+        else:
+            rest.append(a)
+    verb, vargs = (rest[0], rest[1:]) if rest and (rest[0] in VERBS or rest[0].startswith("-")) else ("", rest)
+    if verb in ("-h", "--help"):
+        sys.stdout.write(USAGE)
+        return 0
+    if verb == "--version":
+        sys.stdout.write(version_string() + "\n")
+        return 0
+    if verb == "--run-tests":
+        if vargs[:1] == ["--list"]:
+            if len(vargs) > 1:
+                err("031", f"--run-tests --list takes no argument, got {len(vargs) - 1}")
+            sys.stdout.write("".join(f"{title}\t{fn.__name__}\n" for title, fn in TESTS))
+            return 0
+        if vargs[:1] == ["--titles"]:
+            if len(vargs) != 2:
+                err("032", f"--run-tests --titles takes one FILE of test titles, got {len(vargs) - 1}")
+            return run_tests_titles(vargs[1])
+        filt = vargs[0] if vargs else ""
+        places = [i for i, (title, _) in enumerate(TESTS) if filt in title]
+        if not places:
+            err("033", f"--run-tests: no test title contains '{filt}'")
+        return run_tests(places)
+    if verb == "--create-config" or verb.startswith("--create-config="):
+        return create_config(verb.split("=", 1)[1] if "=" in verb else (vargs[0] if vargs else ""))
+    if verb.startswith("--") and verb[2:] in VERBS:
+        err("034", f"no such option '{verb}' -- you mean `{NAME} {verb[2:]}`")
+    if verb.startswith("-") and verb != "--install":
+        err("035", f"unknown option '{verb}' -- `{NAME} --help`")
+    if verb in ("last", "collect", "--install") and vargs:
+        err("036", f"'{verb}' takes no argument: {' '.join(vargs)}")
+    if verb == "namer" and vargs[:1] != ["add"]:
+        err("037", f"namer: the one verb is add -- {NAME} namer add <COMMAND>")
+    PHASE[0] = "reading the config"
+    c = read_conf()
+    PHASE[0] = f"running {verb or 'the view'}"
+    table: dict[str, Callable[[], int]] = {
+        "": lambda: cmd_show(c, vargs),
+        "explain": lambda: cmd_explain(c, vargs),
+        "last": lambda: cmd_last(c),
+        "collect": lambda: cmd_collect(c),
+        "namer": lambda: cmd_namer_add(c, vargs[1:]),
+        "--install": lambda: cmd_install(c),
+    }
+    return table[verb]()
+
+
+# ---------------------------------------------------------------------------
+# --run-tests: the tool run as a program, its machine a JSON file (FileSource)
+
+def test_plant(spec: str) -> None:
+    """What a test plants in the tool it runs: site=<file> the site file, src=<file> the machine,
+    root (is root), now=<epoch>, ps=<program> the ps a look would start, launchd=<dir>, listto=<s>,
+    boom (an exception nothing expects)."""
+    global site_conf, launchd_dir, ps_path, list_to, source, is_root, now_s, cmd_show
+    key, _, val = spec.partition("=")
+    if key == "site":
+        site_conf = val
+    elif key == "src":
+        source = lambda: FileSource(val)            # noqa: E731
+    elif key == "root":
+        is_root = lambda: True                      # noqa: E731
+    elif key == "now":
+        now_s = lambda: float(val)                  # noqa: E731
+    elif key == "ps":
+        ps_path = val
+    elif key == "launchd":
+        launchd_dir = val
+    elif key == "listto":
+        list_to = float(val)
+    elif key == "boom":
+        def boom(c: Conf, words: list[str]) -> int:
+            raise ZeroDivisionError("planted by the test")
+        cmd_show = boom
+    else:
+        raise ValueError(f"no plant {spec!r}")
+
+
+LOADER: Final = """\
+import sys, importlib.util, importlib.machinery
+ld = importlib.machinery.SourceFileLoader("my_load", sys.argv[1])
+spec = importlib.util.spec_from_loader("my_load", ld)
+assert spec is not None
+m = importlib.util.module_from_spec(spec)
+ld.exec_module(m)
+for part in sys.argv[3].split(","):
+    if part != "-" and hasattr(m, "test_plant"):
+        m.test_plant(part)
+sys.exit(m.main(sys.argv[4:], log_root=sys.argv[2]))
+"""
+
+
+def this_user() -> str:
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+class T:
+    """What a test gets: its own directory and site, the verdict helpers."""
+
+    def __init__(self) -> None:
+        self.root = ""
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, what: str) -> None:
+        sys.stdout.write(f"  ok   {what}\n")
+        self.passed += 1
+
+    def bad(self, what: str) -> None:
+        sys.stdout.write(f"  FAIL {what}\n")
+        self.failed += 1
+
+    def is_(self, what: str, got: object, want: object) -> None:
+        if got == want:
+            self.ok(what)
+        else:
+            self.bad(f"{what} (want {want!r}, got {got!r})")
+
+    def has(self, what: str, text: str, part: str) -> None:
+        if part in text:
+            self.ok(what)
+        else:
+            self.bad(f"{what} (no {part!r} in {text!r})")
+
+    def p(self, *rel: str) -> str:
+        return os.path.join(self.root, *rel)
+
+    def setup(self, root: str) -> None:
+        self.root = root
+        for d in ("home", "bin", "log", "data", "local"):
+            os.makedirs(self.p(d))
+        self.site()
+        self.conf()
+
+    def site(self, **over: str) -> None:
+        kv = {"DATA_BASE_DIR": self.p("data"), "LOG_BASE_DIR": self.p("log"), "HOST": "ada"}
+        kv.update(over)
+        with open(self.p("site.conf"), "w") as fh:
+            fh.write("".join(f'{k}="{v}"\n' for k, v in kv.items() if v))
+
+    def conf(self, text: str = "## the test's config\n") -> None:
+        with open(self.p("conf"), "w") as fh:
+            fh.write(text)
+
+    def records(self) -> str:
+        return self.p("data", NAME)
+
+    def proc(self, args: Sequence[str], plant: str = "-", script: str = "",
+             env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+        """PLANT: what test_plant plants, comma-separated, beside the test's site file.
+        The run is `python3 <loader file> ...`, never `-c`, and keeps PATH and MY_ROLLOUT_REACH*: a suite
+        my-rollout records then counts what the tool ran here toward the test running."""
+        e = {"PATH": self.p("bin") + os.pathsep + os.environ.get("PATH", ""), "HOME": self.p("home"),
+             "USER": this_user(), "COLUMNS": "100", CONFIG_ENV: self.p("conf")}
+        e.update({k: v for k, v in os.environ.items() if k.startswith("MY_ROLLOUT_REACH")})
+        e.update(env or {})
+        e = {k: v for k, v in e.items() if v}
+        loader = self.p("loader.py")
+        if not os.path.exists(loader):
+            with open(loader, "w") as fh:
+                fh.write(LOADER)
+        plants = f"site={self.p('site.conf')}" + ("" if plant == "-" else f",{plant}")
+        return subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", loader, script or os.path.realpath(__file__), self.p("log"),
+             plants, *args],
+            cwd=self.root, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+
+    def run(self, *args: str, plant: str = "-", script: str = "", env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        p = self.proc(args, plant, script, env)
+        o, e = p.communicate()
+        return p.returncode, o.decode(errors="replace"), e.decode(errors="replace")
+
+    def put(self, recs: Iterable[LoadRecord], fresh: bool = True) -> None:
+        """RECS into the records' folder, a plain file a day; FRESH: the files there before go."""
+        d = self.records()
+        os.makedirs(d, exist_ok=True)
+        if fresh:
+            for _, path in day_files(d):
+                os.remove(path)
+        for r in recs:
+            with open(os.path.join(d, f"{day_of(r.t)}.jsonl"), "a") as fh:
+                fh.write(load_line(r) + "\n")
+
+    def look(self, name: str, now: float, procs: list[dict[str, object]], **more: object) -> str:
+        """The machine of one look as a FileSource file: its time, processes and the rest."""
+        d: dict[str, object] = {"now": now, "procs": procs, "cores": 2, "ticks": [int(now), int(now) * 2]}
+        d.update(more)
+        path = self.p(f"{name}.json")
+        with open(path, "w") as fh:
+            json.dump(d, fh)
+        return path
+
+    def collect(self, name: str, now: float, procs: list[dict[str, object]], **more: object) -> tuple[int, str, str]:
+        return self.run("collect", plant=f"root,src={self.look(name, now, procs, **more)}")
+
+    def stored(self) -> list[LoadRecord]:
+        return load_records(self.records(), 0, 4e9)[0]
+
+
+def at(day: str, hhmm: str, sec: int = 5) -> float:
+    """DAY at HH:MM:SEC, local time."""
+    return time.mktime(time.strptime(f"{day} {hhmm}:{sec:02d}", "%Y-%m-%d %H:%M:%S"))
+
+
+def wrow(name: str, cpu: float = 0.0, kind: str = "tool", **kw: object) -> WhatRow:
+    w = WhatRow(name, kind, cpu, 0, 1, 0, 0, 0.0, 0, 0, "", "", "")
+    return dataclasses.replace(w, **kw)
+
+
+def rec(t: float, load: float = 1.0, cores: int = 18, **kw: object) -> LoadRecord:
+    r = LoadRecord(t, 60.0, (load, load, load), cores, 0.0, 1, 0.0, (), (), (), (), (), (), 0, (), ())
+    return dataclasses.replace(r, **kw)
+
+
+def ps_row(pid: int, ppid: int, command: str, **kw: object) -> dict[str, object]:
+    d: dict[str, object] = {"pid": pid, "ppid": ppid, "command": command}
+    d.update(kw)
+    return d
+
+
+def wt(pid: int, command: str, what: str, state: Literal["R", "U"] = "U", user: str = "me", start: float = 0.0,
+       volume: str | None = None) -> Waiter:
+    return Waiter(pid, 1, user, start, state, "biowai", command, what, volume, ("launchd",))
+
+
+def what_in(r: LoadRecord, name: str) -> WhatRow | None:
+    return next((w for w in r.whats if w.name == name), None)
+
+
+def section(o: str, head: str) -> list[str]:
+    """The lines of O after the line starting HEAD, up to the next blank line."""
+    lines = o.splitlines()
+    i = next((k for k, x in enumerate(lines) if x.startswith(head)), len(lines))
+    got: list[str] = []
+    for x in lines[i + 1:]:
+        if not x.strip():
+            break
+        got.append(x)
+    return got
+
+
+def t_suite_guard(t: T) -> None:
+    with open(os.path.realpath(__file__)) as fh:
+        defs: list[str] = re.findall(r"^def (t_\w+)\(", fh.read(), flags=re.M)
+    listed = [fn.__name__ for _, fn in TESTS]
+    titles = [title for title, _ in TESTS]
+    t.is_("the suite: no test function defined twice (the later one silently replaces the first)",
+          sorted({d for d in defs if defs.count(d) > 1}), [])
+    t.is_("...every one in the run list, exactly once",
+          (sorted(set(defs) - set(listed)), sorted({x for x in listed if listed.count(x) > 1})), (list[str](), list[str]()))
+    t.is_("...every title unique -- --titles picks by title", sorted({x for x in titles if titles.count(x) > 1}), [])
+
+
+def t_runner(t: T) -> None:
+    rc, o, _ = t.run("--run-tests", "--list")
+    t.is_("--run-tests --list: one '<title> TAB <function>' per test, nothing run",
+          (rc, o.splitlines()[:1], len(o.splitlines())),
+          (0, [f"{TESTS[0][0]}\t{TESTS[0][1].__name__}"], len(TESTS)))
+    titles = t.p("titles")
+    with open(titles, "w") as fh:
+        fh.write("no test has this title\n")
+    rc, o, _ = t.run("--run-tests", "--titles", titles)
+    t.is_("ADVERSARIAL: --titles naming a title no test has: the plan 0, said, the run FAILS",
+          (rc, o.startswith("1..0\n"), " >>> --titles: 1 title(s) name no test of the run list -- "
+           "'no test has this title'" in o), (1, True, True))
+    with open(titles, "w") as fh:
+        fh.write("")
+    rc, o, _ = t.run("--run-tests", "--titles", titles)
+    t.is_("--titles with an empty FILE: the plan 0, rc 0", (rc, o.startswith("1..0\n")), (0, True))
+    rc, _, e = t.run("--run-tests", "--titles", t.p("nope"))
+    t.is_("--titles with a FILE that is not there: rc 1, named", (rc, e.startswith("ERROR ")), (1, True))
+
+
+def t_reach_child(t: T) -> None:
+    """my-rollout records a test's subprocess only when it starts as `python3 <script>` (not -c) and keeps
+    MY_ROLLOUT_REACH*: most tests reach the tool only through T.run."""
+    probe = t.p("probe")
+    with open(probe, "w") as fh:
+        fh.write("import os, sys\n\ndef main(args, log_root):\n"
+                 "    print(os.path.basename(sys.argv[0]), os.environ.get('MY_ROLLOUT_REACH_PROBE'))\n"
+                 "    return 0\n")
+    os.environ["MY_ROLLOUT_REACH_PROBE"] = "kept"
+    try:
+        rc, o, e = t.run(script=probe)
+    finally:
+        del os.environ["MY_ROLLOUT_REACH_PROBE"]
+    t.is_("T.run: a script file, not -c, and MY_ROLLOUT_REACH* kept", (rc, o, e), (0, "loader.py kept\n", ""))
+
+
+def t_face(t: T) -> None:
+    rc, o, _ = t.run("--help")
+    t.is_("--help: the usage, rc 0", (rc, o), (0, USAGE))
+    rc, o, _ = t.run("--version")
+    t.is_("--version: the number", (rc, o.startswith(f"{NAME} {VERSION}")), (0, True))
+    rc, _, e = t.run("--bogus")
+    t.is_("an unknown option: rc 1, ERROR", (rc, e.startswith("ERROR ") and "--bogus" in e), (1, True))
+    rc, _, e = t.run("--explain")
+    t.has("a dashed verb: named as the verb", e, "you mean `my-load explain`")
+    rc, _, e = t.run("last", "x")
+    t.is_("last with a word: rc 1, ERROR", (rc, "takes no argument" in e), (1, True))
+    rc, _, e = t.run("1h", "-x")
+    t.is_("the view with an unknown option: rc 1, ERROR", (rc, "unknown option '-x'" in e), (1, True))
+    rc, _, e = t.run("--install")
+    t.is_("--install not as root: the house line, rc 1", (rc, "needs root -- rerun under sudo: sudo my-load --install" in e),
+          (1, True))
+
+
+def t_config(t: T) -> None:
+    rc, o, _ = t.run("--create-config")
+    t.is_("--create-config: the defaults on stdout", (rc, o), (0, DEFAULT_CONFIG))
+    t.conf('EVERY="1m"\nBOGUS="x"\n')
+    rc, _, e = t.run("last")
+    t.is_("an unknown key: rc 1, the key named", (rc, "no key BOGUS" in e), (1, True))
+    t.conf('EVERY=1m\n')
+    rc, _, e = t.run("last")
+    t.is_("a line that is no KEY=\"value\": rc 1, file and line named", (rc, f"{t.p('conf')}:1:" in e), (1, True))
+    os.makedirs(t.p("search"))
+    with open(t.p("search", f"{NAME}.conf.GLOBAL"), "w") as fh:
+        fh.write('EVERY="5m"\nKEEP="3d"\n')
+    with open(t.p("local", f"{NAME}.conf"), "w") as fh:
+        fh.write('EVERY="2m"\n')
+    t.site(CONFIG_SEARCH_DIR=t.p("search"), CONFIG_LOCAL_DIR=t.p("local"))
+    rc, _, e = t.run("last", env={CONFIG_ENV: ""})
+    t.has("GLOBAL then LOCAL: the LOCAL file's EVERY wins", e, "EVERY = 2m")
+    t.conf('NAMERS="a\n  b c\n"\n')
+    rc, o, e = t.run("namer", "add", "x", plant="root", env={"SUDO_USER": this_user()})
+    with open(t.p("conf")) as fh:
+        got = fh.read()
+    t.is_("a value over several lines: each line one namer, the new one added after them",
+          (rc, got), (0, f'NAMERS="a\nb c\nx"\nNAMER_USER="{this_user()}"\n'))
+
+
+def t_site_dangling(t: T) -> None:
+    os.remove(t.p("site.conf"))
+    os.symlink(t.p("nowhere"), t.p("site.conf"))
+    rc, _, e = t.run("last")
+    t.is_("ADVERSARIAL: a site file that is a link to nothing: an ERROR, not the neutral values",
+          (rc, "(a link to nothing)" in e), (1, True))
+
+
+def t_cut_line(t: T) -> None:
+    day = "2026-12-07"
+    t.put([rec(at(day, "10:41"), 71.5)])
+    with open(os.path.join(t.records(), f"{day}.jsonl"), "a") as fh:
+        fh.write(load_line(rec(at(day, "10:42"), 86.2))[:40])     # the power went
+    t.run("collect", plant=f"root,src={t.look('a', at(day, '10:43'), [ps_row(10, 1, 'x')])}")
+    rc, o, _ = t.run("10:41-10:45", plant=f"now={at(day, '12:00')}")
+    t.is_("a line cut mid-write: skipped and named as the last line, rc 0",
+          (rc, o.rstrip().splitlines()[-1]), (0, f"1 line of {day}.jsonl not read (cut at 10:42: a power loss)"))
+    t.has("...the records around it read: 2 of 5", o, "2 records of 5")
+
+
+def t_gz_plain(t: T) -> None:
+    t.put([rec(at("2026-12-06", "23:58"), 3.0), rec(at("2026-12-06", "23:59"), 4.0),
+           rec(at("2026-12-07", "00:00"), 5.0)])
+    old = os.path.join(t.records(), "2026-12-06.jsonl")
+    with open(old, "rb") as src, gzip.open(old + ".gz", "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    os.remove(old)
+    _, o, _ = t.run("2026-12-06", "23:58-00:00", plant=f"now={at('2026-12-08', '12:00')}")
+    t.has("a .gz day and a plain day of one span read as one: 3 records", o,
+          " >>> load on ada, 2026-12-06 23:58 to 12-07 00:00: 3 records, 18 cores")
+
+
+def t_keep(t: T) -> None:
+    t.conf('KEEP="2d"\n')
+    t.put([rec(at("2026-12-05", "10:00")), rec(at("2026-12-06", "10:00"))])
+    with open(os.path.join(t.records(), "notes.txt"), "w") as fh:
+        fh.write("mine\n")
+    rc, _, _ = t.collect("a", at("2026-12-07", "00:01"), [ps_row(10, 1, "x")])
+    t.is_("KEEP 2d at the day's first record: the third day removed, the second gzipped, today's plain",
+          (rc, sorted(os.listdir(t.records()))),
+          (0, ["2026-12-06.jsonl.gz", "2026-12-07.jsonl", "last.json", "notes.txt"]))
+    t.has("ADVERSARIAL: a file that is no record (notes.txt) stays", " ".join(os.listdir(t.records())), "notes.txt")
+
+
+def t_child_once(t: T) -> None:
+    P = ps_row(10, 1, "parentprog", cpu=1.0, start=500.0)
+    t.collect("a", 1000.0, [P, ps_row(11, 10, "childprog", cpu=2.0, start=600.0)])
+    t.collect("b", 1060.0, [P, ps_row(11, 10, "childprog", cpu=5.0, start=600.0)])
+    rc, _, _ = t.collect("c", 1120.0, [ps_row(10, 1, "parentprog", cpu=1.0, child=6.0, start=500.0)])
+    recs = t.stored()
+    b, c = recs[1], recs[2]
+    t.is_("the child's rise while it lives: its own row", (getattr(what_in(b, "childprog"), "cpu", None)), 3.0)
+    t.is_("ADVERSARIAL: a child seen once, then ended: its parent carries only what was not counted yet",
+          (rc, getattr(what_in(c, "parentprog"), "cpu", None), what_in(c, "childprog")), (0, 1.0, None))
+
+
+def t_pid_reused(t: T) -> None:
+    P = ps_row(10, 1, "parentprog", cpu=1.0, start=500.0)
+    t.collect("a", 1000.0, [P, ps_row(50, 10, "oldprog", cpu=2.0, start=600.0)])
+    t.collect("b", 1060.0, [P, ps_row(50, 10, "oldprog", cpu=5.0, start=600.0)])
+    t.collect("c", 1120.0, [ps_row(10, 1, "parentprog", cpu=1.0, child=5.0, start=500.0),
+                            ps_row(50, 10, "newprog", cpu=2.0, start=1100.0)])
+    c = t.stored()[2]
+    t.is_("ADVERSARIAL: a pid reused -- the new process charged in full, the old one's CPU not subtracted from it",
+          (getattr(what_in(c, "newprog"), "cpu", None), getattr(what_in(c, "parentprog"), "cpu", None)), (2.0, 0.0))
+
+
+def t_namer_hangs(t: T) -> None:
+    namer = t.p("bin", "namer")
+    with open(namer, "w") as fh:
+        fh.write("#!/bin/dash\nsleep 30\n")
+    os.chmod(namer, 0o755)
+    t.conf(f'NAMERS="{namer}"\nNAMER_USER="{this_user()}"\nNAMER_TO="1s"\n')
+    t.collect("a", 1000.0, [ps_row(10, 1, "rsync -a /x /y")])
+    t0 = time.monotonic()
+    rc, _, e = t.collect("b", 1060.0, [ps_row(10, 1, "rsync -a /x /y", cpu=3.0)])
+    took = time.monotonic() - t0
+    r = t.stored()[-1]
+    t.is_("ADVERSARIAL: a namer that hangs: the record written within NAMER_TO (1 s), by program and user",
+          (rc, took < 6, getattr(what_in(r, "rsync"), "cpu", None)), (0, True, 3.0))
+    t.is_("...and it says so: in the record and on stderr",
+          (dict(r.namers).get(namer, "")[:7], f"namer '{namer}': over 1s" in e), ("over 1s", True))
+
+
+def t_namer_names(t: T) -> None:
+    namer = t.p("bin", "namer")
+    with open(namer, "w") as fh:
+        fh.write("#!/bin/dash\ncat > /dev/null\nprintf '10\\tsession\\tsession py/my-plex\\n11\\tsuite\\tbogus\\n'\n")
+    os.chmod(namer, 0o755)
+    other = t.p("bin", "other")
+    with open(other, "w") as fh:
+        fh.write("#!/bin/dash\ncat > /dev/null\nprintf '11\\tstep\\tstep 2026-12-07_x\\n10\\tstep\\tnot this\\n'\n")
+    os.chmod(other, 0o755)
+    t.conf(f'NAMERS="{other}\n{namer}"\nNAMER_USER="{this_user()}"\n')
+    procs = [ps_row(10, 1, "claude", cpu=1.0), ps_row(11, 1, "/bin/dash ./cmd.sh", cpu=1.0),
+             ps_row(12, 1, "/usr/libexec/mds_stores", user="root", uid=0, cpu=1.0)]
+    t.collect("a", 1000.0, procs)
+    procs = [{**p, "cpu": 2.0} for p in procs]
+    t.collect("b", 1060.0, procs)
+    r = t.stored()[-1]
+    t.is_("the namers: the first to name a process wins; the rest by program, a system user's with its user",
+          sorted((w.name, w.kind) for w in r.whats if w.name != "not seen"),
+          [("mds_stores (root)", "system"), ("not this", "step"), ("step 2026-12-07_x", "step")])
+
+
+def t_not_seen(t: T) -> None:
+    t.collect("a", 1000.0, [ps_row(10, 1, "x", cpu=0.0)], ticks=[0, 100])
+    t.collect("b", 1060.0, [ps_row(10, 1, "x", cpu=10.0)], ticks=[50, 200])
+    t.collect("c", 1120.0, [ps_row(10, 1, "x", cpu=110.0)], ticks=[100, 300])
+    recs = t.stored()
+    t.is_("not seen: the machine's busy seconds (half of 2 cores x 60 s) less what was charged (10)",
+          getattr(what_in(recs[1], "not seen"), "cpu", None), 50.0)
+    t.is_("ADVERSARIAL: charged more than busy: not seen is 0, never below",
+          getattr(what_in(recs[2], "not seen"), "cpu", None), 0.0)
+
+
+def t_volume(t: T) -> None:
+    both = ["/", "/Volumes/backup", "/Volumes/backup2"]
+    t.is_("ADVERSARIAL: /Volumes/backup2/x lies on /Volumes/backup2, never /Volumes/backup",
+          volume_of("rsync -a /Volumes/backup2/x /tmp/y", "/", ["/Volumes/backup", "/", "/Volumes/backup2"]),
+          "/Volumes/backup2")
+    t.is_("ADVERSARIAL: ...and with backup2 not mounted, on /, never /Volumes/backup (whole components)",
+          volume_of("rsync -a /Volumes/backup2/x", "/", ["/", "/Volumes/backup"]), "/")
+    t.is_("no path among the arguments: the working directory's volume",
+          volume_of("find . -name x", "/Volumes/backup/horse", both), "/Volumes/backup")
+    t.is_("the program's own path is not what it works on",
+          volume_of("/Volumes/backup/bin/tool", "/Users/me", both), "/")
+    t.collect("a", 1000.0, [ps_row(10, 1, "find -x /Volumes/backup/horse", state="U", cwd="/")],
+              mounts=[["/dev/disk3s1", "/"], ["/dev/disk9s1", "/Volumes/backup"]])
+    t.collect("b", 1060.0, [ps_row(10, 1, "find -x /Volumes/backup/horse", state="U", cwd="/")],
+              mounts=[["/dev/disk3s1", "/"], ["/dev/disk9s1", "/Volumes/backup"]])
+    r = t.stored()[-1]
+    t.is_("...as the collector records it: the waiter's volume", [w.volume for w in r.waiters], ["/Volumes/backup"])
+
+
+def t_sleeping(t: T) -> None:
+    procs = [ps_row(10, 1, "sleeper", state="S"), ps_row(11, 1, "runner", state="R+"),
+             ps_row(12, 1, "waiter", state="U")]
+    t.collect("a", 1000.0, procs)
+    t.collect("b", 1060.0, procs)
+    r = t.stored()[-1]
+    t.is_("ADVERSARIAL: a sleeping process (S) counted in its state, no waiter; R and U are waiters",
+          (dict(r.states), sorted(w.pid for w in r.waiters)), ({"S": 1, "R": 1, "U": 1}, [11, 12]))
+
+
+def t_collect_root(t: T) -> None:
+    rc, _, e = t.run("collect", plant=f"src={t.look('a', 1000.0, [])}")
+    t.is_("collect not as root: the house line, rc 1",
+          (rc, "needs root -- rerun under sudo: sudo my-load collect" in e), (1, True))
+    os.makedirs(os.path.join(t.records(), "collect.lock"))
+    rc, o, _ = t.collect("b", 1000.0, [])
+    t.is_("a second collector while one runs: one line, rc 0, nothing recorded",
+          (rc, "another collector runs" in o, t.stored()), (0, True, list[LoadRecord]()))
+    os.rmdir(os.path.join(t.records(), "collect.lock"))
+    t.conf('NAMERS="my-ai load-whats"\n')
+    rc, _, e = t.collect("c", 1000.0, [])
+    t.is_("NAMERS set and NAMER_USER empty: root refuses, rc 1", (rc, "NAMER_USER is empty while NAMERS" in e),
+          (1, True))
+    t.conf()
+    t.collect("d", 1000.0, [])
+    rc, o, _ = t.collect("e", 1060.0, [ps_row(10, 1, "x", cpu=1.0)])
+    t.is_("collect: its one line", (rc, re.sub(r"\d", "N", o)),
+          (0, " >>> load: NN:NN recorded -- load N.N, busy NN%, N what, N.NN s\n"))
+
+
+def t_namer_add(t: T) -> None:
+    env = {"SUDO_USER": this_user()}
+    rc, o, _ = t.run("namer", "add", "my-ai load-whats", plant="root", env=env)
+    with open(t.p("conf")) as fh:
+        first = fh.read()
+    t.is_("namer add: the command into NAMERS, NAMER_USER the root shell's user",
+          (rc, first), (0, f'## the test\'s config\nNAMERS="my-ai load-whats"\nNAMER_USER="{this_user()}"\n'))
+    rc, o, _ = t.run("namer", "add", "my-ai load-whats", plant="root", env=env)
+    rc2, o2, _ = t.run("namer", "add", "my-ai   'load-whats'", plant="root", env=env)
+    with open(t.p("conf")) as fh:
+        after = fh.read()
+    t.is_("twice: the second changes nothing, and says so", (rc, "nothing to change" in o, after), (0, True, first))
+    t.is_("ADVERSARIAL: the command under another spacing and quoting is the same line",
+          (rc2, "nothing to change" in o2), (0, True))
+    t.conf()
+    rc, _, e = t.run("namer", "add", "x", plant="root", env={"SUDO_USER": ""})
+    t.is_("NAMER_USER empty and no SUDO_USER: refused, the key named", (rc, "set NAMER_USER in" in e), (1, True))
+
+
+DAY7: Final = "2026-12-07"
+
+
+def case_records() -> list[LoadRecord]:
+    """The real case, 2026-12-07 10:41-10:45 on ada (session me's watch.log): load 71.5, 86.2, 92.8,
+    67.2 on 18 cores, /Volumes/backup/ada_data listed in 7.34 s at 10:41, no record at 10:44.
+    The whats are examples: no record of that span exists. A suite from 10:38, bztransmit on the
+    backup disk."""
+    m = 60.0 * 18
+    recs: list[LoadRecord] = []
+    for hhmm, load in (("10:38", 40.0), ("10:39", 50.0), ("10:40", 60.0), ("10:41", 71.5), ("10:42", 86.2),
+                       ("10:43", 92.8), ("10:45", 67.2)):
+        listings: tuple[tuple[str, float | None], ...] = (("/", 0.1), ("/Volumes/backup/ada_data", 7.34)) \
+            if hhmm == "10:41" else (("/", 0.1),)
+        recs.append(rec(at(DAY7, hhmm), load, busy=0.95 * m, listings=listings, whats=(
+            wrow("suite my-ai (gate)", 0.5 * m, "suite", mem=3_100_000_000, read=100_000_000),
+            wrow("bztransmit (root)", 0.04 * m, "system", read=2_000_000_000, written=5_000_000_000),
+            wrow("not seen", 0.07 * m, "none")),
+            disks=(Disk("disk9", "backup", 41_000_000 * 60, 88_000_000 * 60, (("bztransmit (root)", 7_000_000_000),)),),
+            states=(("R", 70), ("U", 2))))
+    return recs
+
+
+def t_view_case(t: T) -> None:
+    t.put(case_records())
+    rc, o, _ = t.run("10:41-10:45", plant=f"now={at(DAY7, '12:00')}")
+    t.is_("the real case: the header -- 4 records of 5, 18 cores, no now",
+          (rc, o.splitlines()[0], "\nnow " in o), (0, f" >>> load on ada, {DAY7} 10:41-10:45: 4 records of 5, 18 cores", False))
+    rows = section(o, "time")
+    t.is_("...a row per record, its load", [r.split()[1] for r in rows], ["71.5", "86.2", "92.8", "67.2"])
+    t.has("...the slow listing at 10:41", rows[0], "ada_data 7.3 s")
+    rank = section(o, "what ")
+    t.is_("...the what with the most CPU first, its since before the span",
+          (rank[0].split()[:3], rank[0].split()[6]), (["suite", "my-ai", "(gate)"], "10:38"))
+    t.has("...the disk's row", "\n".join(section(o, "disk ")), "disk9  backup")
+    t.is_("...the missing minute, last", o.rstrip().splitlines()[-1],
+          "4 of 5 minutes recorded: none at 10:44 (collector not started)")
+
+
+def t_since(t: T) -> None:
+    m = 60.0 * 18
+    recs = [rec(at("2026-12-06", hhmm), whats=(wrow("early", 0.2 * m),)) for hhmm in ("23:57", "23:58", "23:59")]
+    for hhmm, there in (("00:00", True), ("00:01", True), ("00:02", False), ("00:03", True), ("00:04", True)):
+        recs.append(rec(at(DAY7, hhmm), whats=(wrow("early", 0.2 * m),) + ((wrow("gappy", 0.1 * m),) if there else ())))
+    t.put(recs)
+    rc, o, _ = t.run("00:01-00:04", plant=f"now={at(DAY7, '12:00')}")
+    rank = {r.split()[0]: r.split() for r in section(o, "what ")}
+    t.is_("ADVERSARIAL: a what present the day before the span: its since is that day's",
+          (rc, rank.get("early", ["?"] * 9)[4:6]), (0, ["Dec", "06"]))
+    t.is_("ADVERSARIAL: a what with a one-minute break: its since is after the break",
+          rank.get("gappy", ["?"] * 9)[4], "00:03")
+
+
+def t_view_no_ps(t: T) -> None:
+    stub = t.p("bin", "ps")
+    with open(stub, "w") as fh:
+        fh.write(f"#!/bin/dash\ntouch {shlex.quote(t.p('ps-ran'))}\necho 'ps: not permitted' >&2\nexit 1\n")
+    os.chmod(stub, 0o755)
+    t.put(case_records())
+    rc, o, e = t.run("10:41-10:45", plant=f"now={at(DAY7, '12:00')},ps={stub}")
+    t.is_("ADVERSARIAL: where ps fails (a sandbox's), the view still prints -- it starts no ps",
+          (rc, o.startswith(" >>> load on ada"), os.path.exists(t.p("ps-ran")), e), (0, True, False, ""))
+
+
+def t_storm(t: T) -> None:
+    """The storm of 2026-12-08 08:41:57 on ada (root's snapshot /tmp/load-catch/20261208_084157.txt,
+    gone since; rebuilt from its figures): load 347, 300 `/bin/ps -axo pid=,command=` at once, each
+    under a different sleeping shell, under my-rollout -- no R/U line names who started them."""
+    day = "2026-12-08"
+    rollout = ps_row(100, 1, "/opt/homebrew/bin/python3 -I -S -B /LINKS/sbin/my-rollout hosts match default",
+                     user="root", uid=0, start=900.0)
+    shells = [ps_row(1000 + i, 100, "/bin/sh -c /bin/ps -axo pid=,command=", user="root", uid=0, start=950.0)
+              for i in range(300)]
+    pss = [ps_row(5000 + i, 1000 + i, "/bin/ps -axo pid=,command=", user="root", uid=0, state="U", start=960.0,
+                  cpu=0.01) for i in range(300)]
+    t.collect("a", at(day, "08:40", 57), [rollout] + shells)
+    t.collect("b", at(day, "08:41", 57), [rollout] + shells + pss, load=[347.0, 300.0, 200.0], cores=18,
+              threads={"R": 3, "U": 300, "S": 400})
+    _, o, _ = t.run("1h", plant=f"now={at(day, '08:42', 10)}")
+    now = section(o, "now ")
+    t.has("the storm: now names who started the 300 ps -- my-rollout, through the sleeping shell",
+          "\n".join(now), "< sh -c /bin/ps -axo pid=,command= < my-rollout hosts match default")
+    t.has("...beside the 300 waiting ps", now[0], "ps (root)            300 waiting")
+
+
+def night(now: float) -> list[LoadRecord]:
+    """24 h of records a minute, ending in the night of 2026-12-07 (load 150-350, 4 R and 23 U at the
+    end, gits listed in 9.0 s); the figures before it are examples."""
+    recs: list[LoadRecord] = []
+    for i in range(1440):
+        t0 = now - 25 - 60 * i
+        load = 150.0 + (i % 200)
+        recs.append(rec(t0, 314.0 if i == 0 else load, busy=0.31 * 60 * 18, states=(("R", 4), ("U", 23)),
+                        listings=(("/", 0.2), ("/Volumes/backup", 2.1), ("/Volumes/stuff/gits", 9.0)),
+                        whats=(wrow("my-ai's supervisors", 0.02 * 60 * 18, "my-ai", waiting=15,
+                                    command="doveadm fetch text mailbox ai"),
+                               wrow("session py/my-plex", 0.09 * 60 * 18, "session", waiting=3,
+                                    command="git status"))))
+    return list(reversed(recs))
+
+
+def t_default(t: T) -> None:
+    now = at("2026-12-08", "00:20", 30)
+    t.put(night(now))
+    rc, o, _ = t.run(plant=f"now={now}")
+    t.is_("the default: now from the newest record, the verdict", (rc, o.splitlines()[0]),
+          (0, " >>> load on ada, 2026-12-08 00:20: 314 -- waiting on disks, not CPU"))
+    t.has("...both counts", o, "now  4 running (R), 23 in disk wait (U); 18 cores, busy 31%")
+    t.has("...each volume's listing", o, "/Volumes/stuff/gits 9.0 s")
+    rows = section(o, "time")
+    t.is_("...then 24 rows, an hour each, avg / peak", (len(rows), rows[0][:5], all(" / " in r for r in rows)),
+          (24, "01:00", True))
+    rc, o, _ = t.run("1h", plant=f"now={now}")
+    rows = section(o, "time")
+    t.is_("my-load 1h: the same now, 30 rows of 2 minutes", (rc, o.splitlines()[0][:21], len(rows), rows[1][:5]),
+          (0, " >>> load on ada, 202", 30, "23:24"))
+
+
+def t_stale(t: T) -> None:
+    now = at("2026-12-08", "00:20", 30)
+    t.put(night(now - 600))
+    rc, o, _ = t.run(plant=f"now={now}")
+    t.is_("ADVERSARIAL: a newest record 10 minutes old: no now, the line that says so",
+          (rc, o.splitlines()[0], "\nnow " in o),
+          (0, " >>> load on ada: no record since 2026-12-08 00:10 (10:25 ago) -- the collector is not running (EVERY = 1m)",
+           False))
+    rc, o, _ = t.run(DAY7, plant=f"now={now}")
+    t.is_("ADVERSARIAL: a day that is over: no now, a row an hour",
+          (rc, "\nnow " in o, o.splitlines()[0][:30], len(section(o, "time"))),
+          (0, False, f" >>> load on ada, {DAY7}: ", 24))
+    week = [rec(now - 3600 * i - 100) for i in range(24 * 7)]
+    t.put(week)
+    rc, o, _ = t.run("7d", plant=f"now={now}")
+    rows = section(o, "time")
+    t.is_("ADVERSARIAL: 7d: 28 rows of 6 hours, never 168", (rc, len(rows), rows[0][:11]), (0, 28, "12-01 06:00"))
+
+
+def t_no_records(t: T) -> None:
+    rc, _, e = t.run()
+    t.is_("no records at all: an ERROR naming the folder and the collector's job, rc 1",
+          (rc, f"no load records in {t.records()}: the collector's job (my-load.collect) has not run" in e), (1, True))
+    rc, _, e = t.run("last")
+    t.is_("last with no records: the same ERROR, rc 1", (rc, "no load records in" in e), (1, True))
+    t.put([rec(at("2026-12-05", "10:00"))])
+    rc, o, _ = t.run("2026-12-01", "10:00-11:00", plant=f"now={at(DAY7, '12:00')}")
+    t.is_("records, none in the span: said with the days kept, rc 0", (rc, o),
+          (0, " >>> load on ada, 2026-12-01 10:00-11:00: 0 records; kept: 2026-12-05 to 2026-12-05 (KEEP = 14d)\n"))
+
+
+def explain_records() -> list[LoadRecord]:
+    """The real case of 2026-12-07 12:50 to 00:20 on ada (session me's look by hand): at load 300, 4 R
+    and 23 U; 15 `doveadm fetch ... mailbox ai` of one user on /Volumes/backup; root's `find -x
+    /Volumes/backup/horse` started 5h26m before; gits listed in 10 s. Times and whats: examples."""
+    peak = at(DAY7, "23:09")
+    recs: list[LoadRecord] = []
+    for hhmm, load in (("23:05", 150.0), ("23:06", 200.0), ("23:07", 250.0), ("23:08", 280.0), ("23:09", 300.0),
+                       ("23:10", 350.0 - 60)):
+        t0 = at(DAY7, hhmm)
+        n = 15 if t0 == peak else 10
+        ws = tuple(wt(100 + i, f"/usr/bin/doveadm fetch text{i} mailbox ai", "my-ai's supervisors", start=t0 - 41,
+                      volume="/Volumes/backup") for i in range(n))
+        ws += (wt(99, "find -x /Volumes/backup/horse", "step 2026-12-07_..", user="root",
+                  start=peak - (5 * 3600 + 26 * 60), volume="/Volumes/backup"),)
+        recs.append(rec(t0, load, busy=0.31 * 60 * 18, states=(("R", 4), ("U", 23)), waiters=ws,
+                        listings=(("/", 0.3), ("/Volumes/stuff/gits", 10.0 if hhmm == "23:08" else 5.0)),
+                        users=(UserRow("me", 412, 0.22 * 60 * 18, 22), UserRow("root", 188, 0.07 * 60 * 18, 4))))
+    return recs
+
+
+def t_explain(t: T) -> None:
+    t.put(explain_records())
+    rc, o, _ = t.run("explain", DAY7, "23:05-23:10", plant=f"now={at('2026-12-08', '12:00')}")
+    t.is_("explain: the verdict at the peak", (rc, o.splitlines()[1]), (0, "load 150-300, at 23:09 300: waiting on disks, not CPU"))
+    t.has("...with both counts", o, "  at 23:09   4 running (R), 23 in disk wait (U); 18 cores, busy 31%")
+    t.has("...15 doveadm as one row", o, "  15  23:09     6    0:41  doveadm fetch ... mailbox ai")
+    t.has("...below it the user, the what, the volume", o, "me; my-ai's supervisors; /Volumes/backup")
+    t.has("...the find under 'older than 1h'", "\n".join(section(o, "older than 1h")),
+          "find -x /Volumes/backup/horse     root  5h26m  U  step 2026-12-07_..")
+    t.has("...gits' slowest listing", o, "/Volumes/stuff/gits      0  -      10.0 s at 23:08")
+    rc, o, _ = t.run("explain", "-V", DAY7, "23:05-23:10", plant=f"now={at('2026-12-08', '12:00')}")
+    t.has("-V: each process of the peak, its parents and command", o, "launchd > doveadm")
+
+
+def t_explain_adv(t: T) -> None:
+    now = f"now={at('2026-12-08', '12:00')}"
+    t.put([rec(at(DAY7, "10:00"), 40.0, states=(("R", 30), ("U", 2)))])
+    rc, o, _ = t.run("explain", DAY7, "10:00-10:00", plant=now)
+    t.is_("ADVERSARIAL: 30 R and 2 U on 18 cores: more to run than cores, never waiting on disks",
+          (rc, o.splitlines()[1], "waiting on disks" in o), (0, "load 40.0-40.0, at 10:00 40.0: more to run than cores", False))
+    t.put([rec(at(DAY7, "10:00"), 4.0, states=(("R", 3), ("U", 2)))])
+    rc, o, _ = t.run("explain", DAY7, "10:00-10:00", plant=now)
+    t.is_("ADVERSARIAL: 3 R and 2 U: the two counts, neither verdict",
+          (o.splitlines()[1], "3 running (R), 2 in disk wait (U)" in o.splitlines()[2]), ("load 4.0-4.0, at 10:00 4.0", True))
+    t.put([rec(at(DAY7, "23:55")), rec(at("2026-12-08", "00:05"))])
+    rc, o, _ = t.run("explain", DAY7, "23:50-00:10", plant=now)
+    t.has("ADVERSARIAL: 23:50 to 00:10 reads both days' files", o.splitlines()[0],
+          f" >>> load on ada, {DAY7} 23:50 to 12-08 00:10: 2 records of 21")
+    two = (wt(1, "doveadm fetch x mailbox ai", "dovecot", user="me"), wt(2, "doveadm fetch x mailbox ai", "dovecot",
+                                                                         user="_dovecot"))
+    t.put([rec(at(DAY7, "10:00"), waiters=two)])
+    rc, o, _ = t.run("explain", DAY7, "10:00-10:00", plant=now)
+    t.is_("ADVERSARIAL: two doveadm of two users are two rows",
+          sorted(x.strip().split(";")[0] for x in section(o, "most ") if ";" in x), ["_dovecot", "me"])
+
+
+def t_last(t: T) -> None:
+    t.put([rec(at(DAY7, "10:41"), 71.5), rec(at(DAY7, "10:42"), 86.2)])
+    rc, o, _ = t.run("last")
+    r = load_parsed(o)
+    t.is_("last: the newest record as its one JSON line", (rc, o.count("\n"), r and r.load[0]), (0, 1, 86.2))
+
+
+def t_install(t: T) -> None:
+    calls = t.p("launchctl.calls")
+    with open(t.p("bin", "launchctl"), "w") as fh:
+        fh.write(f"#!/bin/dash\nprintf '%s\\n' \"$*\" >> {shlex.quote(calls)}\n"
+                 f"case $1 in print) [ -e {shlex.quote(t.p('loaded'))} ] ;; "
+                 f"bootstrap) touch {shlex.quote(t.p('loaded'))} ;; bootout) rm -f {shlex.quote(t.p('loaded'))} ;; esac\n")
+    os.chmod(t.p("bin", "launchctl"), 0o755)
+    with open(t.p("bin", "trash"), "w") as fh:
+        fh.write(f"#!/bin/dash\nmkdir -p {shlex.quote(t.p('trashed'))} && mv \"$1\" {shlex.quote(t.p('trashed'))}/\n")
+    os.chmod(t.p("bin", "trash"), 0o755)
+    plant = f"root,launchd={t.p('LD')}"
+    rc, o, _ = t.run("--install", plant=plant)
+    path = t.p("LD", f"{LABEL}.plist")
+    with open(path, "rb") as fh:
+        pl = cast("dict[str, object]", plistlib.load(fh))
+    t.is_("--install: the LaunchDaemon -- StartInterval EVERY, `collect`, loaded",
+          (rc, pl.get("StartInterval"), cast("list[str]", pl.get("ProgramArguments"))[1:], os.path.exists(t.p("loaded"))),
+          (0, 60, ["collect"], True))
+    t.is_("...the records' folder, every user's to read", oct(os.stat(t.records()).st_mode & 0o777), "0o755")
+    with open(calls) as fh:
+        n = fh.read().count("bootstrap")
+    rc, o, _ = t.run("--install", plant=plant)
+    with open(calls) as fh:
+        n2 = fh.read().count("bootstrap")
+    t.is_("ADVERSARIAL: a second run changes nothing, and says so", (rc, "    > " in o, n2 - n, o.splitlines()[-1][:41]),
+          (0, False, 0, " >>> my-load --install: nothing to change"))
+    t.conf('EVERY="0"\n')
+    rc, o, _ = t.run("--install", plant=plant)
+    t.is_("EVERY 0: unloaded, its file into the trash",
+          (rc, os.path.exists(path), os.path.exists(t.p("trashed", f"{LABEL}.plist")), os.path.exists(t.p("loaded"))),
+          (0, False, True, False))
+
+
+def t_unexpected(t: T) -> None:
+    rc, _, e = t.run(plant="boom")
+    t.is_("an unexpected error: rc 1, one line, the trace in a file",
+          (rc, e.count("\n"), "internal error" in e, os.path.exists(t.p("log", f"{NAME}.trace"))), (1, 1, True, True))
+
+
+TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
+    ("the suite: every test function in the run list once, every title unique", t_suite_guard),
+    ("--run-tests --list and --titles: the runner my-rollout's commit gate calls", t_runner),
+    ("T.run starts the tool as my-rollout's recorder can watch it", t_reach_child),
+    ("--help, --version, a bad option, a stray word, --install not as root", t_face),
+    ("config: --create-config, an unknown key, a bad line, GLOBAL then LOCAL, a value over lines", t_config),
+    ("site.conf: a link to nothing is an error, not the neutral values", t_site_dangling),
+    ("records: a line cut mid-write is skipped and named", t_cut_line),
+    ("records: a .gz and a plain file of one span read as one", t_gz_plain),
+    ("records: KEEP 2d removes the third day, and nothing that is no record file", t_keep),
+    ("collect: a child seen once, then ended, is counted once", t_child_once),
+    ("collect: a reused pid -- the old one's CPU is not subtracted from the new", t_pid_reused),
+    ("collect: a namer that hangs -- the record is written within NAMER_TO and says so", t_namer_hangs),
+    ("collect: the namers name, the first wins, the rest by program and user", t_namer_names),
+    ("collect: not seen is busy less charged, 0 when charged is more", t_not_seen),
+    ("collect: a path argument's volume by whole components; no path: the working directory's", t_volume),
+    ("collect: a sleeping process is counted in its state, no waiter", t_sleeping),
+    ("collect: root only, one at a time, NAMER_USER, its one line", t_collect_root),
+    ("namer add: twice changes nothing; another spacing is the same line", t_namer_add),
+    ("view: 10:41-10:45 -- the top what and its since, the slow listing, the disk, 4 records of 5", t_view_case),
+    ("view: since before the span, and after a break", t_since),
+    ("view: prints where ps fails -- it starts no ps", t_view_no_ps),
+    ("view: the storm -- now names who started 300 ps", t_storm),
+    ("view: the default is now and 24 hourly rows; 1h is 30 rows", t_default),
+    ("view: a stale newest record, a past day, 7d's rows", t_stale),
+    ("view: no records -- an ERROR, rc 1; none in the span -- the kept days, rc 0", t_no_records),
+    ("explain: waiting on disks, 15 doveadm one row, find older than 1h, gits' listing", t_explain),
+    ("explain: more to run than cores; the two counts alone; across midnight; two users two rows", t_explain_adv),
+    ("last: the newest record as one JSON line", t_last),
+    ("--install: the LaunchDaemon, the records' folder; a second run changes nothing; EVERY 0", t_install),
+    ("an unexpected error: rc 1, the trace in a file", t_unexpected),
+)
+
+
+RT_PICK: Final = "MY_LOAD_TEST_PICK"   # set in a block's process: its tests, `<K>:<place in TESTS>,...`
+
+
+def run_tests_titles(path: str) -> int:
+    """`--run-tests --titles FILE`: exactly the tests whose titles FILE lists, one
+    per line, as --run-tests runs them. A title the run list does not hold is
+    said, and the run fails: a gate never passes on a test it did not run."""
+    try:
+        with open(path, errors="replace") as fh:
+            want = [ln.rstrip("\n") for ln in fh if ln.strip()]
+    except OSError as e:
+        err("038", f"--run-tests --titles: '{path}' cannot be read ({e.strerror}) -- name a file of test "
+                   f"titles, one per line")
+    place = {title: i for i, (title, _) in reversed(list(enumerate(TESTS)))}
+    unknown = [x for x in want if x not in place]
+    rc = run_tests(list(dict.fromkeys(place[x] for x in want if x in place)))
+    if unknown:
+        sys.stdout.write(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+                         f"{'; '.join(repr(x) for x in unknown[:3])}\n")
+        return 1
+    return rc
+
+
+def run_tests(places: list[int]) -> int:
+    """TAP: the plan first, then `ok K - title` / `not ok K - title` as each test
+    ends, K its number in the selection PLACES (places in TESTS). The tests are
+    dealt round-robin into BLOCKS run in parallel, one process and temp root
+    each; a test keeps its number, so the TAP lines say the same in any order.
+    They stream as they come; the rest of a block's output is printed in ONE
+    piece when it ends."""
+    # A suite started in the background by a non-interactive shell inherits
+    # SIGINT IGNORED; restore the default for this process.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    if RT_PICK in os.environ:
+        return run_block([(int(k), int(i)) for k, i in (x.split(":") for x in os.environ[RT_PICK].split(","))])
+    sys.stdout.write(f"1..{len(places)}\n")
+    sys.stdout.flush()
+    v = sys.version_info
+    if not places:
+        sys.stdout.write(f" >>> self-test (python {v.major}.{v.minor}.{v.micro}): 0 passed, 0 failed [0 test(s)]\n")
+        return 0
+    nblk = max(1, min(len(places), os.cpu_count() or 2))
+    picks = [",".join(f"{j + 1}:{places[j]}" for j in range(b, len(places), nblk)) for b in range(nblk)]
+    procs = [subprocess.Popen([sys.executable, "-I", "-S", "-B", os.path.realpath(__file__), "--run-tests"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env={**os.environ, RT_PICK: pick}, text=True) for pick in picks]
+    lock = threading.Lock()
+    tap = re.compile(r"(not )?ok \d+ - ")
+    outs: list[list[str]] = [[] for _ in procs]
+
+    def pump(p: subprocess.Popen[str], got: list[str]) -> None:
+        assert p.stdout is not None
+        for ln in p.stdout:
+            got.append(ln)
+            if tap.match(ln):
+                with lock:
+                    sys.stdout.write(ln)
+                    sys.stdout.flush()
+        p.wait()
+    pumps = [threading.Thread(target=pump, args=(p, got), daemon=True) for p, got in zip(procs, outs)]
+    for th in pumps:
+        th.start()
+    passed = failed = 0
+    for pick, p, th, got in zip(picks, procs, pumps, outs):
+        th.join()
+        with lock:                       # the other blocks' TAP lines still stream
+            sys.stdout.write(f"\n >>> tests {pick}\n" + "".join(ln for ln in got if not tap.match(ln)))
+            sys.stdout.flush()
+        m = re.search(r"^ >>> block: (\d+) passed, (\d+) failed$", "".join(got), re.MULTILINE)
+        if m is None:
+            sys.stdout.write(f"  FAIL block {pick} ended without its summary [rc {p.returncode}]\n")
+            failed += 1
+        else:
+            passed, failed = passed + int(m.group(1)), failed + int(m.group(2))
+    sys.stdout.write(f" >>> self-test (python {v.major}.{v.minor}.{v.micro}): {passed} passed, {failed} failed "
+                     f"[{len(places)} test(s) in {nblk} block(s)]\n")
+    return 0 if failed == 0 else 1
+
+
+def run_block(picks: list[tuple[int, int]]) -> int:
+    """One block: each (K, place in TESTS) of PICKS as test number K, in a temp root of its own."""
+    top = os.path.realpath(tempfile.mkdtemp(prefix=f"{NAME}-tests."))
+    t = T()
+    try:
+        for k, i in picks:
+            title, fn = TESTS[i]
+            sys.stdout.write(f"== {title}\n")
+            bad = t.failed
+            t.setup(os.path.join(top, str(k)))
+            try:
+                fn(t)
+            except Exception as e:       # a crashing test is a failure, not the end
+                t.bad(f"the test crashed: {type(e).__name__}: {e}")
+            sys.stdout.write(f"{'ok' if t.failed == bad else 'not ok'} {k} - {title}\n")
+            sys.stdout.flush()
+    finally:
+        shutil.rmtree(top, ignore_errors=True)
+    sys.stdout.write(f" >>> block: {t.passed} passed, {t.failed} failed\n")
+    return 0 if t.failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
