@@ -1550,14 +1550,20 @@ def slots(span: Span, every: int, now: float) -> int:
     return max(1, int((min(span.end, now) - span.start) // every))
 
 
-def records_of(n: int, m: int) -> str:
-    return f"{n} records of {m}" if n < m else f"{n} records"
+def missing(records: list[LoadRecord], span: Span, every: int, now: float) -> list[int]:
+    """The slots of SPAN up to NOW (one an EVERY) that hold no record: the one count the header and
+    the last line both say -- two records in one minute (a `collect` by hand) fill one slot."""
+    have = {int((r.t - span.start) // every) for r in records}
+    return [i for i in range(slots(span, every, now)) if i not in have]
+
+
+def records_of(records: list[LoadRecord], span: Span, every: int, now: float) -> str:
+    n, miss = slots(span, every, now), missing(records, span, every, now)
+    return f"{n - len(miss)} records of {n}" if miss else f"{len(records)} records"
 
 
 def missing_line(records: list[LoadRecord], span: Span, every: int, now: float) -> list[str]:
-    n = slots(span, every, now)
-    have = {int((r.t - span.start) // every) for r in records}
-    miss = [i for i in range(n) if i not in have]
+    n, miss = slots(span, every, now), missing(records, span, every, now)
     if not miss:
         return []
     times = ", ".join(hm(span.start + i * every) for i in miss[:5]) + (f" and {len(miss) - 5} more" if len(miss) > 5 else "")
@@ -1792,7 +1798,8 @@ def shared(cmds: Iterable[str]) -> str:
 def load_explain(records: list[LoadRecord], label: str, host: str, verbose: bool, width: int,
                  count: str) -> list[str]:
     """Pure: why the load was what it was -- the verdict at the peak with both counts, the commands
-    that ran or waited grouped, the volumes, the old ones, the users; -V each process of the peak."""
+    that ran or waited grouped, the volumes, the old ones, the users with CPU or a process that ran or
+    waited; -V every user and each process of the peak."""
     peak = max(records, key=lambda r: r.load[0])
     lo, hi = min(r.load[0] for r in records), max(r.load[0] for r in records)
     v = verdict(st(peak, "R"), st(peak, "U"), peak.cores)
@@ -1845,9 +1852,13 @@ def load_explain(records: list[LoadRecord], label: str, host: str, verbose: bool
         lines += ["", f"older than 1h at {hm(peak.t)}"]
         lines += [f"{cut(display(w.command), 32):<32}  {w.user}  {fmt_age(peak.t - w.start)}  {w.state}  {w.what}"
                   for w in old]
+    def ucpu(u: UserRow) -> str:
+        return pct(u.cpu / (peak.span * peak.cores)) if peak.span else "-"
+    users = [u for u in peak.users if verbose or u.active or ucpu(u) not in ("0%", "-")]
     lines += ["", f"{'user':<12} {'processes':>9} {'CPU':>5}  ran or waited"]
-    lines += [f"{cut(u.user, 12):<12} {u.procs:>9} {pct(u.cpu / (peak.span * peak.cores)) if peak.span else '-':>5}  {u.active:>13}"
-              for u in peak.users]
+    lines += [f"{cut(u.user, 12):<12} {u.procs:>9} {ucpu(u):>5}  {u.active:>13}" for u in users]
+    if len(peak.users) > len(users):
+        lines.append(f"{len(peak.users) - len(users)} more users: -V")
     if verbose:
         lines += ["", f"{'pid':<6} {'ppid':<6} {'user':<10} {'age':<6} s  {'wchan':<7} parents and command"]
         for w in peak.waiters:
@@ -1896,7 +1907,7 @@ def cmd_show(c: Conf, words: list[str]) -> int:
     every = c.every or 60
     PHASE[0] = "reading the records"
     recs, notes = load_records(c.records, span.start, span.end)
-    n = records_of(len(recs), slots(span, every, now))
+    n = records_of(recs, span, every, now)
     if not recs:
         out(f" >>> load on {c.host}, {span.label}: 0 records; {kept(c)}")
         for x in notes:
@@ -1928,7 +1939,7 @@ def cmd_explain(c: Conf, words: list[str]) -> int:
         out(f" >>> load on {c.host}, {span.label}: 0 records; {kept(c)}")
         return 0
     lines = load_explain(recs, span.label, c.host, OUT.vrb, width(),
-                         records_of(len(recs), slots(span, c.every or 60, now)))
+                         records_of(recs, span, c.every or 60, now))
     tail = missing_line(recs, span, c.every or 60, now) + notes
     for line in lines + ([""] + tail if tail else []):
         out(line)
@@ -2649,6 +2660,18 @@ def t_view_case(t: T) -> None:
           "4 of 5 minutes recorded: none at 10:44 (collector not started)")
 
 
+def t_view_twice(t: T) -> None:
+    """The real case, ada 2026-12-14 19:58 (`my-load`, the past 24 h): its header said `524 records of
+    1438` above `523 of 1438 minutes recorded` -- one minute held two records."""
+    recs = case_records()
+    recs.insert(4, rec(at(DAY7, "10:41") + 30, 71.5))
+    t.put(recs)
+    rc, o, _ = t.run("10:41-10:45", plant=f"now={at(DAY7, '12:00')}")
+    t.is_("ADVERSARIAL: a minute recorded twice -- the header's count is the last line's",
+          (rc, o.splitlines()[0].split(": ")[1].split(",")[0], o.rstrip().splitlines()[-1].split(" minutes")[0]),
+          (0, "4 records of 5", "4 of 5"))
+
+
 def t_since(t: T) -> None:
     m = 60.0 * 18
     recs = [rec(at("2026-12-06", hhmm), whats=(wrow("early", 0.2 * m),)) for hhmm in ("23:57", "23:58", "23:59")]
@@ -2775,7 +2798,8 @@ def explain_records() -> list[LoadRecord]:
                   start=peak - (5 * 3600 + 26 * 60), volume="/Volumes/backup"),)
         recs.append(rec(t0, load, busy=0.31 * 60 * 18, states=(("R", 4), ("U", 23)), waiters=ws,
                         listings=(("/", 0.3), ("/Volumes/stuff/gits", 10.0 if hhmm == "23:08" else 5.0)),
-                        users=(UserRow("me", 412, 0.22 * 60 * 18, 22), UserRow("root", 188, 0.07 * 60 * 18, 4))))
+                        users=(UserRow("me", 412, 0.22 * 60 * 18, 22), UserRow("root", 188, 0.07 * 60 * 18, 4),
+                               UserRow("_rmd", 18, 0.001 * 60 * 18, 0))))
     return recs
 
 
@@ -2789,8 +2813,11 @@ def t_explain(t: T) -> None:
     t.has("...the find under 'older than 1h'", "\n".join(section(o, "older than 1h")),
           "find -x /Volumes/backup/horse     root  5h26m  U  step 2026-12-07_..")
     t.has("...gits' slowest listing", o, "/Volumes/stuff/gits      0  -      10.0 s at 23:08")
+    t.is_("ADVERSARIAL (ada 2026-12-14 19:58: 44 users at 0% and 0): a user with neither CPU nor a process that "
+          "ran or waited is no row", [x.split()[0] for x in section(o, "user ")], ["me", "root", "1"])
     rc, o, _ = t.run("explain", "-V", DAY7, "23:05-23:10", plant=f"now={at('2026-12-08', '12:00')}")
     t.has("-V: each process of the peak, its parents and command", o, "launchd > doveadm")
+    t.has("-V: every user", "\n".join(section(o, "user ")), "_rmd")
 
 
 def t_explain_adv(t: T) -> None:
@@ -2949,13 +2976,14 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: root only, one at a time, NAMER_USER, its one line", t_collect_root),
     ("namer add: twice changes nothing; another spacing is the same line", t_namer_add),
     ("view: 10:41-10:45 -- the top what and its since, the slow listing, the disk, 4 records of 5", t_view_case),
+    ("view: a minute recorded twice -- the header's count is the last line's", t_view_twice),
     ("view: since before the span, and after a break", t_since),
     ("view: prints where ps fails -- it starts no ps", t_view_no_ps),
     ("view: the storm -- now names who started 300 ps", t_storm),
     ("view: the default is now and 24 hourly rows; 1h is 30 rows", t_default),
     ("view: a stale newest record, a past day, 7d's rows", t_stale),
     ("view: no records -- an ERROR, rc 1; none in the span -- the kept days, rc 0", t_no_records),
-    ("explain: waiting on disks, 15 doveadm one row, find older than 1h, gits' listing", t_explain),
+    ("explain: waiting on disks, 15 doveadm one row, find older than 1h, gits' listing, users at 0 behind -V", t_explain),
     ("explain: more to run than cores; the two counts alone; across midnight; two users two rows", t_explain_adv),
     ("last: the newest record as one JSON line", t_last),
     ("--install: the LaunchDaemon, the records' folder; a second run changes nothing; EVERY 0", t_install),

@@ -65,9 +65,10 @@ cores`; neither is said as the two counts alone. Then, of the processes that ran
   is the mounted volume a path among its arguments lies on, else its working directory's.
 - **a row per volume**: the most processes on it at once, and the slowest listing of its root.
 - **the processes older than an hour** at the peak: `find -x /Volumes/backup/horse  root  5h26m`.
-- **a row per user**: its processes, its CPU share, how many of its processes ran or waited.
+- **a row per user** with CPU or a process that ran or waited: its processes, its CPU share, how many of them ran
+  or waited.
 
-`-V` adds each such process of the peak minute: pid, parent, user, age, state, what it waits in (`ps`'s `wchan`),
+`-V` adds every user, and each such process of the peak minute: pid, parent, user, age, state, what it waits in (`ps`'s `wchan`),
 its parents' programs up to launchd, and its command.
 
 A minute the collector did not run -- the Mac asleep, or too loaded to start it -- has no row, and the first line
