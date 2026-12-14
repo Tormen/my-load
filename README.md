@@ -91,7 +91,8 @@ while the launcher has no grant. A launcher that runs another program is never r
 grant): the job then runs `my-load` itself, and `--install` says how to rebuild it. A tool that names
 processes registers its namer from its own `--install`, as root: `my-load namer add "my-ai load-whats"` puts the
 command into `NAMERS` of the LOCAL config once; it refuses while no user would run it (`NAMER_USER` empty and
-site.conf names no `MY_USER`).
+site.conf names no `MY_USER`). `my-load namer`, as any user, lists `NAMERS` as the next collection runs them, one
+command a line, so that `--install` can check its add at once (`last` shows a namer only after a collection).
 
 The config, `my-load.conf`:
 

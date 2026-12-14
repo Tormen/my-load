@@ -1352,6 +1352,18 @@ def set_key(text: str, key: str, value: str) -> str:
     return f'{text}{"" if not text or text.endswith(chr(10)) else chr(10)}{key}="{value}"\n'
 
 
+def cmd_namers(c: Conf) -> int:
+    """NAMERS as the next collection runs them, one command a line, read-only: a tool's --install checks with
+    it that its `namer add` took, at once, where `last` shows the namer only after a collection; -V adds who
+    runs them and the files they come from."""
+    for cmd in c.namers:
+        out(cmd)
+    if OUT.vrb:
+        out(f" >>> {len(c.namers)} namer(s), run as {c.namer_user or 'nobody (NAMER_USER and MY_USER empty)'}; "
+            f"read from {', '.join(c.files) or 'no config file'}")
+    return 0
+
+
 def cmd_namer_add(c: Conf, words: list[str]) -> int:
     """COMMAND into NAMERS of the LOCAL config, once -- refused while no user would run it (NAMER_USER
     empty and the site names no MY_USER)."""
@@ -2000,6 +2012,7 @@ Usage: my-load [-V] [-D] [<SPAN>] [<WHAT>]
        my-load last
        my-load collect                  (root; the collector's job)
        my-load --install                (root)
+       my-load namer [-V]
        my-load namer add <COMMAND>      (root)
        my-load --create-config | --version | --run-tests [<FILTER>]
 
@@ -2022,6 +2035,8 @@ records, a line a minute (EVERY); it starts no ps.
               it), run through my-fda's launcher my-fda-my-load for
               Full Disk Access, and the records' folder; a second
               run changes nothing
+  namer       NAMERS as the next collection runs them, one command
+              a line (for tools); -V: who runs them, which files
   namer add   puts COMMAND into NAMERS in the LOCAL config, once: a
               second run changes nothing (a tool's --install calls it)
   -V          also the whats under 1%, memory level and swap
@@ -2111,8 +2126,8 @@ def _main(args: list[str]) -> int:
         err("035", f"unknown option '{verb}' -- `{NAME} --help`")
     if verb in ("last", "collect", "--install") and vargs:
         err("036", f"'{verb}' takes no argument: {' '.join(vargs)}")
-    if verb == "namer" and vargs[:1] != ["add"]:
-        err("037", f"namer: the one verb is add -- {NAME} namer add <COMMAND>")
+    if verb == "namer" and vargs[:1] not in ([], ["add"]):
+        err("037", f"namer: '{vargs[0]}' -- {NAME} namer lists NAMERS, {NAME} namer add <COMMAND> adds one")
     PHASE[0] = "reading the config"
     c = read_conf()
     PHASE[0] = f"running {verb or 'the view'}"
@@ -2121,7 +2136,7 @@ def _main(args: list[str]) -> int:
         "explain": lambda: cmd_explain(c, vargs),
         "last": lambda: cmd_last(c),
         "collect": lambda: cmd_collect(c),
-        "namer": lambda: cmd_namer_add(c, vargs[1:]),
+        "namer": lambda: cmd_namer_add(c, vargs[1:]) if vargs else cmd_namers(c),
         "--install": lambda: cmd_install(c),
     }
     return table[verb]()
@@ -2869,6 +2884,24 @@ def t_explain_adv(t: T) -> None:
           sorted(x.strip().split(";")[0] for x in section(o, "most ") if ";" in x), ["_dovecot", "me"])
 
 
+def t_namer_list(t: T) -> None:
+    """The real case, py/my-ai/af (2026-12-14): my-ai's --install checks right after its `namer add` that it is a
+    namer -- `last` shows a namer only after the next collection, so that check failed."""
+    t.site(CONFIG_LOCAL_DIR=t.p("local"))
+    env = {CONFIG_ENV: "", "SUDO_USER": ""}
+    rc, o, e = t.run("namer", env=env)
+    t.is_("namer with no NAMERS: nothing listed, rc 0", (rc, o, e), (0, "", ""))
+    t.run("namer", "add", "my-ai load-whats", plant="root", env=env)
+    rc, o, e = t.run("namer", env=env)
+    t.is_("ADVERSARIAL: after `namer add` as root, `namer` as the user lists it before any collection",
+          (rc, o, e, os.path.exists(t.records())), (0, "my-ai load-whats\n", "", False))
+    rc, o, _ = t.run("namer", "-V", env=env)
+    t.has("-V: who runs them and the file they come from", o,
+          f" >>> 1 namer(s), run as {this_user()}; read from {t.p('local', NAME + '.conf')}")
+    rc, _, e = t.run("namer", "list", env=env)
+    t.is_("namer with another word: refused, both forms named", (rc, "namer lists NAMERS" in e), (1, True))
+
+
 def t_last(t: T) -> None:
     t.put([rec(at(DAY7, "10:41"), 71.5), rec(at(DAY7, "10:42"), 86.2)])
     rc, o, _ = t.run("last")
@@ -3003,6 +3036,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: root only, one at a time, NAMER_USER, its one line", t_collect_root),
     ("namer add: twice changes nothing; another spacing is the same line", t_namer_add),
     ("namer add as root with no SUDO_USER: registered, run as MY_USER", t_namer_add_no_sudo),
+    ("namer: NAMERS listed for the user, an add seen at once", t_namer_list),
     ("view: 10:41-10:45 -- the top what and its since, the slow listing, the disk, 4 records of 5", t_view_case),
     ("view: a minute recorded twice -- the header's count is the last line's", t_view_twice),
     ("view: since before the span, and after a break", t_since),
