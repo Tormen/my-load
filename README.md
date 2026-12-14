@@ -107,6 +107,20 @@ The config, `my-load.conf`:
 
 ## Learned
 
+### 2026-12-14 22:06  #FROM:,rollout/2026-12-14_211008_my-load_cpu-clusters-look-ada/ada.me.log@e962e8e2dd (ada, Mac17,14, Apple M5 Max, as me)
+
+- `sysctl hw.nperflevels` is 2: `perflevel0` "Super", 6 cores; `perflevel1` "Performance", 12; no third level. The
+  chip has no efficiency cluster.
+- `ps -o pri,nice` of a shell and of its child: plain 20 / 20; under `taskpolicy -b` 4 / 4; under `taskpolicy -c
+  background` 4 / 4; under `taskpolicy -c utility` 20 / 20. nice stays 0 under each. Background priority reaches the
+  child; the utility clamp does not show in `pri` at all.
+- my-rollout's `auto --daemon` (root), its Pythons, my-ai's sessions (`my-ai-run`) and its publish jobs all ran at
+  pri 20, nice 0: no my-* work runs at a lower priority today.
+- Of 825 processes, 345 ran at pri 4 (the system's own background work), 264 at 20, 216 above 20 (31 to 97).
+
+What follows for my-load: where background work runs on a chip without efficiency cores, and what `-c utility`
+does, `ps` cannot show -- design 1's slice 0b measures both (per-CPU ticks under load).
+
 ### 2026-12-14 11:27  #FROM:`my-fda --help` (my-fda 0.9, b79e321)
 
 - `my-fda create [<NAME>] <TARGET>` builds `/Library/PrivilegedHelperTools/my-fda-<NAME>` (root:wheel 755), which
