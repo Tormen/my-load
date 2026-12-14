@@ -33,7 +33,8 @@ my-rollout's: `my-rollout load-whats`) for the first four kinds and names the re
 Each number is of the whole machine: 100% is every core busy for the whole minute. CPU a process's children used
 before they ended counts for that process's what. What the collector could not charge to anyone -- a process whose
 parent ended with it between two looks -- is the row `not seen`: the machine's busy time less everything charged.
-A namer that failed or took over `NAMER_TO` is said in that minute's row; its processes are then named by program
+A minute's whats under 1% of a core, none of their processes in disk wait, are summed into the row `the rest`
+(about 580 of 600 on a quiet minute); the ranking lists both sums last, with no `since`. A namer that failed or took over `NAMER_TO` is said in that minute's row; its processes are then named by program
 and user.
 
 **Now** opens every view whose span ends now (no `<SPAN>`, or `1h`, `2d`), from the newest record: the load and
@@ -74,13 +75,19 @@ says how many are missing. `-V` adds the whats under 1%, the memory level and th
 
 **The records** are `DATA_BASE_DIR/my-load/<YYYY-MM-DD>.jsonl` (written by root, readable by every user), a line a
 minute, appended in one write; a line cut by a power loss is skipped and said. A day that is over is compressed
-(`.jsonl.gz`); days older than `KEEP` are removed. About 3 MB for today and under 1 MB a kept day; a day like
-2026-12-07, with 30 processes waiting in every minute, about 15 MB and 2 MB (estimates).
+(`.jsonl.gz`); days older than `KEEP` are removed. A record is about 13 KB, 1.2 KB compressed: 18 MB for today
+and under 2 MB a kept day (ada, 2026-12-14; a minute with many processes in disk wait keeps each of their whats,
+and weighs more).
 
 ## Setup
 
 On the Mac to watch, as root: `my-load --install` -- the collector's LaunchDaemon (`my-load.collect`, every
-`EVERY`; `EVERY = 0` removes it) and the records' folder; a second run changes nothing. A tool that names
+`EVERY`; `EVERY = 0` removes it) and the records' folder; a second run changes nothing. The job runs the collector
+through my-fda's launcher `my-fda-my-load` (created when there is none): without Full Disk Access macOS refuses the
+listings of `/Volumes`. Its grant is a click in System Settings, so `--install` runs `my-fda add` when someone is
+at the terminal, else says the command -- as root, at the Mac's screen (Screen Sharing works) -- and exits 1
+while the launcher has no grant. A launcher that runs another program is never rebuilt (a rebuild loses its
+grant): the job then runs `my-load` itself, and `--install` says how to rebuild it. A tool that names
 processes registers its namer from its own `--install`, as root: `my-load namer add "my-ai load-whats"` puts the
 command into `NAMERS` of the LOCAL config once, and `NAMER_USER` to the root shell's user (`SUDO_USER`).
 
@@ -96,6 +103,20 @@ The config, `my-load.conf`:
 | `NAMER_TO` | `10s` | how long one namer may take |
 
 ## Learned
+
+### 2026-12-14 11:27  #FROM:`my-fda --help` (my-fda 0.9, b79e321)
+
+- `my-fda create [<NAME>] <TARGET>` builds `/Library/PrivilegedHelperTools/my-fda-<NAME>` (root:wheel 755), which
+  runs TARGET as root with all its arguments; never over an existing one: a rebuild loses its grant.
+- `my-fda launcher <NAME>` prints the launcher's path, a TAB and the user it runs TARGET as, else nothing and rc 1;
+  it needs no root. Every other command needs root, from a Terminal that has Full Disk Access itself.
+- `my-fda add <PATH>` puts PATH into the Full Disk Access list switched off and opens the pane: macOS grants only on
+  a click there; it then checks that it is on.
+- `my-fda status [<NAME>]` names each launcher's target, whether it is current, its grant and the job that runs it;
+  `test <NAME>` starts that job through launchd, the only run that proves the grant.
+
+What follows for my-load: `--install` asks `launcher`, creates the launcher once, reads `-V status` for its target
+and grant, and runs `add` only with someone at the terminal.
 
 ### 2026-12-14 04:11  #FROM:,rollout/2026-12-14_034338_my-load_load-look/probe.py@65cc04b354 (an 18-core Mac, root, Darwin 27, Python 3.15.3)
 

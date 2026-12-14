@@ -308,7 +308,7 @@ class Disk:
 class WhatRow:
     """One what in a record's span."""
     name: str
-    kind: str                               # suite session my-ai step tool system, none (not seen)
+    kind: str                               # suite session my-ai step tool system; rest, none: the two sums
     cpu: float                              # CPU-s, its ended children's included
     mem: int                                # footprint, now
     procs: int
@@ -320,6 +320,13 @@ class WhatRow:
     command: str                            # its commonest command, cut at 200
     parent: str                             # that command's commonest parent
     grandparent: str                        # ...and its parent, when the parent is a shell or python
+
+
+# two rows of a record are sums, not a what: the whats under 1% of a core, and the busy CPU no process
+# was charged with; neither has a since, and the ranking lists them last
+REST: Final = "the rest"
+NOT_SEEN: Final = "not seen"
+SUMS: Final = (REST, NOT_SEEN)
 
 
 @dataclass(frozen=True)
@@ -1101,7 +1108,15 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> tuple[LoadRec
             sum(io[p.pid][0] for p in ps_), sum(io[p.pid][1] for p in ps_), min(p.start for p in ps_),
             sum(p.state.startswith("U") for p in ps_), sum(p.state.startswith("R") for p in ps_),
             command, parent, grand))
-    rows_w.append(WhatRow("not seen", "none", round(max(0.0, busy - charged), 3), 0, 0, 0, 0, 0.0, 0, 0, "", "", ""))
+    # a record keeps a what that kept 1% of a core busy or had a process in disk wait; the others,
+    # some 500 on a Mac, are summed into one row: ~10 KB a minute instead of ~185 KB
+    small = [w for w in rows_w if w.cpu < 0.01 * span and not w.waiting]
+    rows_w = [w for w in rows_w if not (w.cpu < 0.01 * span and not w.waiting)]
+    if small:
+        rows_w.append(WhatRow(REST, "rest", round(sum(w.cpu for w in small), 3), sum(w.mem for w in small),
+                              sum(w.procs for w in small), sum(w.read for w in small),
+                              sum(w.written for w in small), 0.0, 0, sum(w.running for w in small), "", "", ""))
+    rows_w.append(WhatRow(NOT_SEEN, "none", round(max(0.0, busy - charged), 3), 0, 0, 0, 0, 0.0, 0, 0, "", "", ""))
     rows_w.sort(key=lambda w: -w.cpu)
 
     def parents(p: Proc) -> tuple[str, ...]:
@@ -1176,8 +1191,10 @@ def cmd_collect(c: Conf) -> int:
         out(f" >>> load: {hm(rec.t)} recorded -- load {fmt_load(rec.load[0])}, the first look: the machine's figures, "
             f"no what, {time.monotonic() - t0:.2f} s")
     else:
+        n = sum(w.name not in SUMS for w in rec.whats)
         out(f" >>> load: {hm(rec.t)} recorded -- load {fmt_load(rec.load[0])}, busy {pct(busy_share(rec))}, "
-            f"{len(rec.whats) - 1} what{'' if len(rec.whats) == 2 else 's'}, {time.monotonic() - t0:.2f} s" + "".join(f"; {f}" for f in failed))
+            f"{n} what{'' if n == 1 else 's'} over 1% of a core, {time.monotonic() - t0:.2f} s"
+            + "".join(f"; {f}" for f in failed))
     return 0
 
 
@@ -1232,12 +1249,58 @@ def trash(path: str) -> None:
     os.replace(path, os.path.join(d, f"{os.path.basename(path)}.{time.strftime('%Y%m%d-%H%M%S')}"))
 
 
+# one `my-fda -V status <NAME>` line: NAME, TARGET with ' (as USER[:GROUP])' when it drops to a user, the
+# source it was built from, 'grant <id> <answer>', 'used by <jobs>', a note, and '(<the launcher's path>)'
+FDA_STATUS: Final = re.compile(r"(\S+) {2,}(.+?)(?: \(as ([^:)]+)(?::[^)]*)?\))? {2,}\S+ {2,}grant (.+?) {2,}"
+                               r"used by .*? {2,}.*? {2}\((.+)\)")
+
+
+def fda_launcher(target: str) -> tuple[str, bool]:
+    """The program the collector's LaunchDaemon starts, and whether it holds Full Disk Access -- without
+    it macOS refuses the listings of /Volumes. my-fda's launcher my-fda-my-load running TARGET as root:
+    created when there is none, granted by `my-fda add` when someone is at the terminal. TARGET itself
+    when my-fda is not here or its launcher runs another program: a rebuild loses the grant, so it is
+    never done here."""
+    fda = shutil.which("my-fda")
+    if not fda:
+        warn("my-fda is not here -- the collector runs without Full Disk Access")
+        return target, False
+    p = run([fda, "launcher", NAME])
+    if p.returncode != 0:
+        out(f"    > my-fda create {NAME} {target} (a launcher: the collector's Full Disk Access)")
+        c = run([fda, "create", NAME, target])
+        if c.returncode != 0:
+            err("039", f"my-fda create {NAME} {target} failed [rc {c.returncode}]: {c.stderr.strip()}")
+        p = run([fda, "launcher", NAME])
+    launcher = p.stdout.strip().partition("\t")[0]
+    if p.returncode != 0 or not os.path.isabs(launcher):
+        err("040", f"my-fda launcher {NAME}: no launcher's path [rc {p.returncode}] [{p.stdout.strip()}]")
+    p = run([fda, "-V", "status", NAME])
+    m = FDA_STATUS.fullmatch(p.stdout.strip())
+    if p.returncode != 0 or not m or m[1] != NAME or m[5] != launcher:
+        err("041", f"my-fda -V status {NAME} does not describe {launcher} [rc {p.returncode}] [{p.stdout.strip()}]")
+    if m[2] != target or m[3]:
+        warn(f"{launcher} runs {m[2]}{f' as {m[3]}' if m[3] else ''}, not {target} as root -- the collector runs "
+             f"without it; to rebuild it: my-fda destroy {NAME} go, then {NAME} --install, then grant it again")
+        return target, False
+    if m[4].endswith(" allowed[2]"):
+        return launcher, True
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        out(f"    > my-fda add {launcher} (switch it on in the pane that opens)")
+        if subprocess.run([fda, "add", launcher], check=False).returncode == 0:
+            return launcher, True
+    warn(f"{launcher} has no Full Disk Access -- grant it: my-fda add {launcher}, as root, at the Mac's screen "
+         f"(Screen Sharing works); the collector runs through it already")
+    return launcher, False
+
+
 def cmd_install(c: Conf) -> int:
-    """The collector's LaunchDaemon (StartInterval EVERY; 0 removes it) and the records' folder."""
+    """The collector's LaunchDaemon (StartInterval EVERY; 0 removes it), through its Full Disk Access
+    launcher, and the records' folder. rc 1 when the collector runs without Full Disk Access."""
     needs_root(f"{NAME} --install")
     path = os.path.join(launchd_dir, f"{LABEL}.plist")
     out(f" >>> {NAME} --install: the collector, as root, every {dur_word(c.every) if c.every else '0 (none)'}")
-    did = False
+    did, access = False, True
     if c.every == 0:
         if run(["launchctl", "print", f"system/{LABEL}"]).returncode == 0:
             out(f"    > launchctl bootout system/{LABEL} (EVERY = 0)")
@@ -1257,15 +1320,17 @@ def cmd_install(c: Conf) -> int:
                 out(f"    > {d} (mode {mode:o}: every user reads the records)")
                 os.chmod(d, mode)
                 did = True
+        program, access = fda_launcher(os.path.abspath(__file__))
         data = plistlib.dumps({
-            "Label": LABEL, "ProgramArguments": [os.path.abspath(__file__), "collect"],
+            "Label": LABEL, "ProgramArguments": [program, "collect"],
             "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
             "StartInterval": c.every, "RunAtLoad": True,
             "StandardOutPath": "/dev/null", "StandardErrorPath": os.path.join(c.logs, "collect.log")})
-        changed = write_file(path, data, f"StartInterval {c.every} s")
+        changed = write_file(path, data, f"StartInterval {c.every} s, through {program}")
         did = launchd_load("system", LABEL, path, changed) or changed or did
-    out(f" >>> {NAME} --install: {'done' if did else 'nothing to change'} -- records in {c.records}")
-    return 0
+    out(f" >>> {NAME} --install: {'done' if did else 'nothing to change'} -- records in {c.records}"
+        + ("" if access else "; the collector has NO Full Disk Access: the listings of /Volumes are refused"))
+    return 0 if access else 1
 
 
 def norm_cmd(x: str) -> str:
@@ -1662,17 +1727,16 @@ def ranking(records: list[LoadRecord], what: str, verbose: bool, earlier: Callab
     end_day = time.localtime(records[-1].t)[:3]
 
     def row(k: Rank) -> str:
-        s = since(k.name, records, earlier) if k.name != "not seen" else None
+        s = since(k.name, records, earlier) if k.name not in SUMS else None
         when = "" if s is None else (hm(s) if time.localtime(s)[:3] == end_day else time.strftime("%b %d", time.localtime(s)))
         return (f"{cut(k.name, 26):<26} {pct(k.cpu / machine) if machine else '-':>5} {pct(k.peak):>4} "
                 f"{hm(k.peak_t) if k.peak else '':<5}  {when:>6} {k.cpu:>6.0f} {fmt_bytes(k.mem):>6} {fmt_bytes(k.disk):>6}")
-    order = sorted((k for k in ranks.values() if k.name != "not seen"), key=lambda k: -k.cpu)
+    order = sorted((k for k in ranks.values() if k.name not in SUMS), key=lambda k: -k.cpu)
     shown = [k for k in order if verbose or (machine and k.cpu / machine >= 0.01)]
     rest = [k for k in order if k not in shown]
     lines = [f"{'what':<26} {'avg':>5} {'peak':>4} {'at':<5}  {'since':>6} {'CPU-s':>6} {'mem':>6} {'disk':>6}"]
     lines += [row(k) for k in shown]
-    if "not seen" in ranks:
-        lines.append(row(ranks["not seen"]).rstrip())
+    lines += [row(ranks[s]).rstrip() for s in SUMS if s in ranks]
     if rest:
         lines.append(f"{cut(f'{len(rest)} more under 1%: -V', 26):<26} {pct(sum(k.cpu for k in rest) / machine) if machine else '-':>5}")
     return lines
@@ -1944,14 +2008,16 @@ records, a line a minute (EVERY); it starts no ps.
   last        the newest record, as its one JSON line (for tools)
   collect     one measurement appended to today's records
   --install   sets up the collector's LaunchDaemon (EVERY; 0 removes
-              it) and the records' folder; a second run changes
-              nothing
+              it), run through my-fda's launcher my-fda-my-load for
+              Full Disk Access, and the records' folder; a second
+              run changes nothing
   namer add   puts COMMAND into NAMERS in the LOCAL config, once: a
               second run changes nothing (a tool's --install calls it)
   -V          also the whats under 1%, memory level and swap
   -D          debug: each command run, each file read
 
-Exit: 0 shown or done; 1 no records, or an error (ERROR NNN).
+Exit: 0 shown or done; 1 no records, --install with the collector
+      lacking Full Disk Access, or an error (ERROR NNN).
 """
 
 
@@ -2398,8 +2464,33 @@ def t_pid_reused(t: T) -> None:
     t.collect("c", 1120.0, [ps_row(10, 1, "parentprog", cpu=1.0, child=5.0, start=500.0),
                             ps_row(50, 10, "newprog", cpu=2.0, start=1100.0)])
     c = t.stored()[2]
-    t.is_("ADVERSARIAL: a pid reused -- the new process charged in full, the old one's CPU not subtracted from it",
-          (getattr(what_in(c, "newprog"), "cpu", None), getattr(what_in(c, "parentprog"), "cpu", None)), (2.0, 0.0))
+    t.is_("ADVERSARIAL: a pid reused -- the new process charged in full, the old one's CPU not subtracted from it; "
+          "the parent at 0 is in the rest, at 0",
+          (getattr(what_in(c, "newprog"), "cpu", None), what_in(c, "parentprog"), getattr(what_in(c, REST), "cpu", None)),
+          (2.0, None, 0.0))
+
+
+def t_rest(t: T) -> None:
+    def procs(k: float) -> list[dict[str, object]]:
+        return [ps_row(10, 1, "big", cpu=30.0 * k), ps_row(11, 1, "edge", cpu=0.6 * k),
+                ps_row(12, 1, "small", cpu=0.3 * k), ps_row(13, 1, "tiny", cpu=0.2 * k, state="R"),
+                ps_row(14, 1, "waiter", cpu=0.0, state="U")]
+    t.collect("a", 1000.0, procs(0.0))
+    rc, o, _ = t.collect("b", 1060.0, procs(1.0))
+    r = t.stored()[-1]
+    rest = what_in(r, REST)
+    t.is_("a record keeps the whats at 1% of a core (0.6 s of 60) or more, and those waiting on a disk",
+          (rc, sorted(w.name for w in r.whats if w.name not in SUMS)), (0, ["big", "edge", "waiter"]))
+    t.is_("ADVERSARIAL: the whats under 1% are summed into the rest, nothing lost: their CPU, processes, the running",
+          (getattr(rest, "cpu", None), getattr(rest, "procs", None), getattr(rest, "running", None),
+           round(sum(w.cpu for w in r.whats if w.name != NOT_SEEN), 3)), (0.5, 2, 1, 31.1))
+    t.has("...and collect's line counts the whats it kept", o, "3 whats over 1% of a core")
+    rk = ranking([r], "", False, lambda _t: [], 120)
+    names = [x[:26].strip() for x in rk]
+    since_col = {x[:26].strip(): x[45:51].strip() for x in rk}     # name 26, avg 5, peak 4, at 5, then since
+    t.is_("ADVERSARIAL: the ranking lists the rest after the whats and before not seen, with no since",
+          (REST in names and names.index("big") < names.index(REST) < names.index(NOT_SEEN),
+           since_col.get("big", "") != "", since_col.get(REST)), (True, True, ""))
 
 
 def t_namer_hangs(t: T) -> None:
@@ -2436,7 +2527,7 @@ def t_namer_names(t: T) -> None:
     t.collect("b", 1060.0, procs)
     r = t.stored()[-1]
     t.is_("the namers: the first to name a process wins; the rest by program, a system user's with its user",
-          sorted((w.name, w.kind) for w in r.whats if w.name != "not seen"),
+          sorted((w.name, w.kind) for w in r.whats if w.name not in SUMS),
           [("mds_stores (root)", "system"), ("not this", "step"), ("step 2026-12-07_x", "step")])
 
 
@@ -2446,9 +2537,9 @@ def t_not_seen(t: T) -> None:
     t.collect("c", 1120.0, [ps_row(10, 1, "x", cpu=110.0)], ticks=[100, 300])
     recs = t.stored()
     t.is_("not seen: the machine's busy seconds (half of 2 cores x 60 s) less what was charged (10)",
-          getattr(what_in(recs[1], "not seen"), "cpu", None), 50.0)
+          getattr(what_in(recs[1], NOT_SEEN), "cpu", None), 50.0)
     t.is_("ADVERSARIAL: charged more than busy: not seen is 0, never below",
-          getattr(what_in(recs[2], "not seen"), "cpu", None), 0.0)
+          getattr(what_in(recs[2], NOT_SEEN), "cpu", None), 0.0)
 
 
 def t_volume(t: T) -> None:
@@ -2497,7 +2588,7 @@ def t_collect_root(t: T) -> None:
     t.collect("d", 1000.0, [])
     rc, o, _ = t.collect("e", 1060.0, [ps_row(10, 1, "x", cpu=1.0)])
     t.is_("collect: its one line", (rc, re.sub(r"\d", "N", o)),
-          (0, " >>> load: NN:NN recorded -- load N.N, busy NN%, N what, N.NN s\n"))
+          (0, " >>> load: NN:NN recorded -- load N.N, busy NN%, N what over N% of a core, N.NN s\n"))
 
 
 def t_namer_add(t: T) -> None:
@@ -2536,7 +2627,7 @@ def case_records() -> list[LoadRecord]:
         recs.append(rec(at(DAY7, hhmm), load, busy=0.95 * m, listings=listings, whats=(
             wrow("suite my-ai (gate)", 0.5 * m, "suite", mem=3_100_000_000, read=100_000_000),
             wrow("bztransmit (root)", 0.04 * m, "system", read=2_000_000_000, written=5_000_000_000),
-            wrow("not seen", 0.07 * m, "none")),
+            wrow(NOT_SEEN, 0.07 * m, "none")),
             disks=(Disk("disk9", "backup", 41_000_000 * 60, 88_000_000 * 60, (("bztransmit (root)", 7_000_000_000),)),),
             states=(("R", 70), ("U", 2))))
     return recs
@@ -2731,13 +2822,80 @@ def t_last(t: T) -> None:
     t.is_("last: the newest record as its one JSON line", (rc, o.count("\n"), r and r.load[0]), (0, 1, 86.2))
 
 
-def t_install(t: T) -> None:
+def fda_stub(t: T, grant: str = "kTCCServiceSystemPolicyAllFiles allowed[2]") -> str:
+    """my-fda as --install asks it: launcher, create, -V status, add; each call into fda/calls. Returns the
+    launcher's path it reports."""
+    d = t.p("fda")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "grant"), "w") as fh:
+        fh.write(grant)
+    q = shlex.quote(d)
+    with open(t.p("bin", "my-fda"), "w") as fh:
+        fh.write(f"#!/bin/dash\nprintf '%s\\n' \"$*\" >> {q}/calls\n"
+                 f"case $1 in\n"
+                 f"launcher) [ -e {q}/my-fda-$2 ] && printf '%s\\t%s\\n' {q}/my-fda-$2 root ;;\n"
+                 f"create) printf '%s' \"$3\" > {q}/target; : > {q}/my-fda-$2 ;;\n"
+                 f"-V) printf '%s  %s  current[0abc]  grant %s  used by system/{LABEL}  -  (%s)\\n' \"$3\" "
+                 f"\"$(cat {q}/target)\" \"$(cat {q}/grant)\" {q}/my-fda-$3 ;;\n"
+                 f"add) touch {q}/added ;;\n"
+                 f"esac\n")
+    os.chmod(t.p("bin", "my-fda"), 0o755)
+    return os.path.join(d, f"my-fda-{NAME}")
+
+
+def fda_calls(t: T) -> list[str]:
+    try:
+        with open(t.p("fda", "calls")) as fh:
+            return [ln.split()[0] if not ln.startswith("-V") else "status" for ln in fh.read().splitlines()]
+    except FileNotFoundError:
+        return []
+
+
+def launchctl_stub(t: T) -> str:
     calls = t.p("launchctl.calls")
     with open(t.p("bin", "launchctl"), "w") as fh:
         fh.write(f"#!/bin/dash\nprintf '%s\\n' \"$*\" >> {shlex.quote(calls)}\n"
                  f"case $1 in print) [ -e {shlex.quote(t.p('loaded'))} ] ;; "
                  f"bootstrap) touch {shlex.quote(t.p('loaded'))} ;; bootout) rm -f {shlex.quote(t.p('loaded'))} ;; esac\n")
     os.chmod(t.p("bin", "launchctl"), 0o755)
+    return calls
+
+
+def program_of(t: T) -> str:
+    with open(t.p("LD", f"{LABEL}.plist"), "rb") as fh:
+        return cast("list[str]", cast("dict[str, object]", plistlib.load(fh)).get("ProgramArguments"))[0]
+
+
+def t_install_fda(t: T) -> None:
+    launchctl_stub(t)
+    plant = f"root,launchd={t.p('LD')}"
+    launcher = fda_stub(t, "kTCCServiceSystemPolicyAllFiles none[0]")
+    rc, o, e = t.run("--install", plant=plant)
+    with open(t.p("fda", "target")) as fh:
+        target = fh.read()
+    t.is_("ADVERSARIAL: no launcher: my-fda creates one for my-load as root, the collector runs through it",
+          (fda_calls(t)[:3], target, program_of(t)),
+          (["launcher", "create", "launcher"], os.path.abspath(__file__), launcher))
+    t.is_("ADVERSARIAL: ...its grant off and nobody at the terminal: no `my-fda add`, said, rc 1",
+          (rc, "add" in fda_calls(t), f"grant it: my-fda add {launcher}" in e, "NO Full Disk Access" in o),
+          (1, False, True, True))
+    fda_stub(t)
+    os.remove(t.p("fda", "calls"))
+    rc, o, _ = t.run("--install", plant=plant)
+    t.is_("granted: rc 0, nothing to change, nothing created", (rc, o.splitlines()[-1][:41], fda_calls(t)),
+          (0, " >>> my-load --install: nothing to change", ["launcher", "status"]))
+    with open(t.p("fda", "target"), "w") as fh:
+        fh.write("/usr/local/bin/other")
+    rc, o, e = t.run("--install", plant=plant)
+    t.is_("ADVERSARIAL: a launcher that runs another program: never rebuilt, never used -- my-load runs itself, "
+          "the rebuild said, rc 1",
+          (rc, program_of(t), fda_calls(t).count("create"), f"my-fda destroy {NAME} go" in e),
+          (1, target, 0, True))
+
+
+def t_install(t: T) -> None:
+    fda_stub(t)
+    calls = launchctl_stub(t)
     with open(t.p("bin", "trash"), "w") as fh:
         fh.write(f"#!/bin/dash\nmkdir -p {shlex.quote(t.p('trashed'))} && mv \"$1\" {shlex.quote(t.p('trashed'))}/\n")
     os.chmod(t.p("bin", "trash"), 0o755)
@@ -2785,6 +2943,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: a namer that hangs -- the record is written within NAMER_TO and says so", t_namer_hangs),
     ("collect: the namers name, the first wins, the rest by program and user", t_namer_names),
     ("collect: not seen is busy less charged, 0 when charged is more", t_not_seen),
+    ("collect: the whats under 1% of a core are summed into the rest; the ranking lists it last", t_rest),
     ("collect: a path argument's volume by whole components; no path: the working directory's", t_volume),
     ("collect: a sleeping process is counted in its state, no waiter", t_sleeping),
     ("collect: root only, one at a time, NAMER_USER, its one line", t_collect_root),
@@ -2800,6 +2959,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("explain: more to run than cores; the two counts alone; across midnight; two users two rows", t_explain_adv),
     ("last: the newest record as one JSON line", t_last),
     ("--install: the LaunchDaemon, the records' folder; a second run changes nothing; EVERY 0", t_install),
+    ("--install: the collector through my-fda's launcher -- created, its grant, another program's", t_install_fda),
     ("an unexpected error: rc 1, the trace in a file", t_unexpected),
 )
 
