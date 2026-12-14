@@ -90,7 +90,8 @@ at the terminal, else says the command -- as root, at the Mac's screen (Screen S
 while the launcher has no grant. A launcher that runs another program is never rebuilt (a rebuild loses its
 grant): the job then runs `my-load` itself, and `--install` says how to rebuild it. A tool that names
 processes registers its namer from its own `--install`, as root: `my-load namer add "my-ai load-whats"` puts the
-command into `NAMERS` of the LOCAL config once, and `NAMER_USER` to the root shell's user (`SUDO_USER`).
+command into `NAMERS` of the LOCAL config once; it refuses while no user would run it (`NAMER_USER` empty and
+site.conf names no `MY_USER`).
 
 The config, `my-load.conf`:
 
@@ -100,7 +101,7 @@ The config, `my-load.conf`:
 | `KEEP` | `14d` | the days of records kept |
 | `VOLUMES` | empty | more folders listed at each measurement, beside every mounted volume's root: the time a listing takes is what a hung disk looks like |
 | `NAMERS` | empty | commands that name processes, one a line: each reads a JSON line per process (pid, ppid, user, start, command) and prints `<pid>` TAB `<kind>` TAB `<what>` for each it knows; the first to name a process wins |
-| `NAMER_USER` | empty | the user every namer runs as (never root) |
+| `NAMER_USER` | empty | the user every namer runs as (never root); empty: site.conf's `MY_USER`, the machine's main user |
 | `NAMER_TO` | `10s` | how long one namer may take |
 
 ## Learned

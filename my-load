@@ -131,7 +131,7 @@ VOLUMES=""
 ## to name a process wins (`my-load namer add <COMMAND>` puts one here)
 NAMERS=""
 
-## the user every namer runs as (never root)
+## the user every namer runs as (never root); empty: the site's main user (site.conf's MY_USER)
 NAMER_USER=""
 
 ## how long one namer may take
@@ -168,6 +168,7 @@ class Site:
     data: str = "/var/db"           # DATA_BASE_DIR
     logs: str = "/var/log"          # LOG_BASE_DIR
     host: str = ""                  # HOST
+    user: str = ""                  # MY_USER: the machine's main user
 
 
 def read_site() -> Site:
@@ -188,7 +189,8 @@ def read_site() -> Site:
     kv = parse_assignments(path, text, "the site file is read the same by every tool, never run")
     d = Site()
     return Site(kv.get("CONFIG_SEARCH_DIR", ""), kv.get("CONFIG_LOCAL_DIR", ""),
-                kv.get("DATA_BASE_DIR", "") or d.data, kv.get("LOG_BASE_DIR", "") or d.logs, kv.get("HOST", ""))
+                kv.get("DATA_BASE_DIR", "") or d.data, kv.get("LOG_BASE_DIR", "") or d.logs, kv.get("HOST", ""),
+                kv.get("MY_USER", "").strip())
 
 
 @dataclass(frozen=True)
@@ -197,7 +199,7 @@ class Conf:
     keep: int                       # days
     volumes: tuple[str, ...]
     namers: tuple[str, ...]
-    namer_user: str
+    namer_user: str                 # NAMER_USER, else the site's MY_USER
     namer_to: float
     records: str                    # DATA_BASE_DIR/my-load
     logs: str                       # LOG_BASE_DIR/my-load
@@ -266,7 +268,7 @@ def read_conf() -> Conf:
     every = duration(kv["EVERY"], "EVERY")
     env = os.environ.get(CONFIG_ENV, "")
     return Conf(every=every, keep=keep // 86400, volumes=lines_of(kv["VOLUMES"]), namers=lines_of(kv["NAMERS"]),
-                namer_user=kv["NAMER_USER"].strip(), namer_to=float(duration(kv["NAMER_TO"], "NAMER_TO")),
+                namer_user=kv["NAMER_USER"].strip() or site.user, namer_to=float(duration(kv["NAMER_TO"], "NAMER_TO")),
                 records=f"{site.data}/{NAME}", logs=f"{site.logs}/{NAME}",
                 host=site.host or socket.gethostname().split(".")[0],
                 local=env or (f"{site.local}/{NAME}.conf" if site.local else ""), files=tuple(files))
@@ -1160,7 +1162,8 @@ def cmd_collect(c: Conf) -> int:
     """One look, appended to today's records, under the lock <records>/collect.lock."""
     needs_root(f"{NAME} collect")
     if c.namers and c.namer_user in ("", "root"):
-        err("018", f"NAMER_USER is {'root' if c.namer_user else 'empty'} while NAMERS is set -- root would run a "
+        err("018", f"NAMER_USER is {'root' if c.namer_user else 'empty'} while NAMERS is set"
+                   f"{'' if c.namer_user else f' and the site names no MY_USER ({site_conf})'} -- root would run a "
                    f"user's command as root; set NAMER_USER to the user the namers run as ({', '.join(c.files)})")
     os.makedirs(c.records, mode=0o755, exist_ok=True)
     lock = os.path.join(c.records, "collect.lock")
@@ -1350,8 +1353,8 @@ def set_key(text: str, key: str, value: str) -> str:
 
 
 def cmd_namer_add(c: Conf, words: list[str]) -> int:
-    """COMMAND into NAMERS of the LOCAL config, once; NAMER_USER set there to the root shell's user
-    when it is empty."""
+    """COMMAND into NAMERS of the LOCAL config, once -- refused while no user would run it (NAMER_USER
+    empty and the site names no MY_USER)."""
     cmd = " ".join(words).strip()
     if not cmd:
         err("020", f"namer add needs a <COMMAND>: {NAME} namer add 'my-tool load-whats'")
@@ -1374,11 +1377,8 @@ def cmd_namer_add(c: Conf, words: list[str]) -> int:
     if not any(norm_cmd(x) == norm_cmd(cmd) for x in have):
         new = set_key(new, "NAMERS", "\n".join(have + (cmd,)))
     if not c.namer_user:
-        su = os.environ.get("SUDO_USER", "")
-        if su in ("", "root"):
-            err("024", f"NAMER_USER is empty and the root shell names no user (SUDO_USER) -- set NAMER_USER in "
-                       f"{target} to the user the namers run as")
-        new = set_key(new, "NAMER_USER", su)
+        err("024", f"NAMER_USER is empty and the site names no MY_USER ({site_conf}) -- set NAMER_USER in "
+                   f"{target} to the user the namers run as")
     if new == text:
         out(f" >>> {NAME} namer add: '{cmd}' is in NAMERS already ({target}) -- nothing to change")
         return 0
@@ -2215,7 +2215,7 @@ class T:
         self.conf()
 
     def site(self, **over: str) -> None:
-        kv = {"DATA_BASE_DIR": self.p("data"), "LOG_BASE_DIR": self.p("log"), "HOST": "ada"}
+        kv = {"DATA_BASE_DIR": self.p("data"), "LOG_BASE_DIR": self.p("log"), "HOST": "ada", "MY_USER": this_user()}
         kv.update(over)
         with open(self.p("site.conf"), "w") as fh:
             fh.write("".join(f'{k}="{v}"\n' for k, v in kv.items() if v))
@@ -2405,11 +2405,11 @@ def t_config(t: T) -> None:
     rc, _, e = t.run("last", env={CONFIG_ENV: ""})
     t.has("GLOBAL then LOCAL: the LOCAL file's EVERY wins", e, "EVERY = 2m")
     t.conf('NAMERS="a\n  b c\n"\n')
-    rc, o, e = t.run("namer", "add", "x", plant="root", env={"SUDO_USER": this_user()})
+    rc, o, e = t.run("namer", "add", "x", plant="root")
     with open(t.p("conf")) as fh:
         got = fh.read()
     t.is_("a value over several lines: each line one namer, the new one added after them",
-          (rc, got), (0, f'NAMERS="a\nb c\nx"\nNAMER_USER="{this_user()}"\n'))
+          (rc, got), (0, 'NAMERS="a\nb c\nx"\n'))
 
 
 def t_site_dangling(t: T) -> None:
@@ -2592,9 +2592,11 @@ def t_collect_root(t: T) -> None:
           (rc, "another collector runs" in o, t.stored()), (0, True, list[LoadRecord]()))
     os.rmdir(os.path.join(t.records(), "collect.lock"))
     t.conf('NAMERS="my-ai load-whats"\n')
+    t.site(MY_USER="")
     rc, _, e = t.collect("c", 1000.0, [])
-    t.is_("NAMERS set and NAMER_USER empty: root refuses, rc 1", (rc, "NAMER_USER is empty while NAMERS" in e),
-          (1, True))
+    t.is_("NAMERS set, NAMER_USER empty and no MY_USER: root refuses, rc 1",
+          (rc, "NAMER_USER is empty while NAMERS is set and the site names no MY_USER" in e), (1, True))
+    t.site()
     t.conf()
     t.collect("d", 1000.0, [])
     rc, o, _ = t.collect("e", 1060.0, [ps_row(10, 1, "x", cpu=1.0)])
@@ -2607,8 +2609,8 @@ def t_namer_add(t: T) -> None:
     rc, o, _ = t.run("namer", "add", "my-ai load-whats", plant="root", env=env)
     with open(t.p("conf")) as fh:
         first = fh.read()
-    t.is_("namer add: the command into NAMERS, NAMER_USER the root shell's user",
-          (rc, first), (0, f'## the test\'s config\nNAMERS="my-ai load-whats"\nNAMER_USER="{this_user()}"\n'))
+    t.is_("namer add: the command into NAMERS, NAMER_USER left to the site's MY_USER",
+          (rc, first), (0, '## the test\'s config\nNAMERS="my-ai load-whats"\n'))
     rc, o, _ = t.run("namer", "add", "my-ai load-whats", plant="root", env=env)
     rc2, o2, _ = t.run("namer", "add", "my-ai   'load-whats'", plant="root", env=env)
     with open(t.p("conf")) as fh:
@@ -2617,8 +2619,33 @@ def t_namer_add(t: T) -> None:
     t.is_("ADVERSARIAL: the command under another spacing and quoting is the same line",
           (rc2, "nothing to change" in o2), (0, True))
     t.conf()
-    rc, _, e = t.run("namer", "add", "x", plant="root", env={"SUDO_USER": ""})
-    t.is_("NAMER_USER empty and no SUDO_USER: refused, the key named", (rc, "set NAMER_USER in" in e), (1, True))
+    t.site(MY_USER="")
+    rc, _, e = t.run("namer", "add", "x", plant="root", env=env)
+    with open(t.p("conf")) as fh:
+        after = fh.read()
+    t.is_("NAMER_USER empty and no MY_USER: refused, both keys named, nothing written",
+          (rc, "names no MY_USER" in e and "set NAMER_USER in" in e, after), (1, True, "## the test's config\n"))
+
+
+def t_namer_add_no_sudo(t: T) -> None:
+    """The real case, 2026-12-14 on ada: root over ssh (no SUDO_USER), no my-load.conf yet, NAMER_USER empty --
+    my-rollout --install's `my-load namer add "my-rollout load-whats"` died on ERROR 024."""
+    namer = t.p("bin", "namer")
+    with open(namer, "w") as fh:
+        fh.write("#!/bin/dash\ncat > /dev/null\nprintf '10\\tstep\\tstep named\\n'\n")
+    os.chmod(namer, 0o755)
+    t.site(CONFIG_LOCAL_DIR=t.p("local"))
+    env = {CONFIG_ENV: "", "SUDO_USER": ""}
+    rc, _, e = t.run("namer", "add", namer, plant="root", env=env)
+    with open(t.p("local", f"{NAME}.conf")) as fh:
+        got = fh.read()
+    t.is_("ADVERSARIAL: root with no SUDO_USER registers its namer, NAMER_USER left empty",
+          (rc, e, got), (0, "", f'NAMERS="{namer}"\n'))
+    procs = [ps_row(10, 1, "/bin/dash ./cmd.sh", cpu=1.0)]
+    t.run("collect", plant=f"root,src={t.look('a', 1000.0, procs)}", env=env)
+    rc, _, e = t.run("collect", plant=f"root,src={t.look('b', 1060.0, [{**procs[0], 'cpu': 2.0}])}", env=env)
+    t.is_("...and the collector runs it as the site's MY_USER: the process named by it",
+          (rc, [w.name for w in t.stored()[-1].whats if w.name not in SUMS]), (0, ["step named"]))
 
 
 DAY7: Final = "2026-12-07"
@@ -2975,6 +3002,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: a sleeping process is counted in its state, no waiter", t_sleeping),
     ("collect: root only, one at a time, NAMER_USER, its one line", t_collect_root),
     ("namer add: twice changes nothing; another spacing is the same line", t_namer_add),
+    ("namer add as root with no SUDO_USER: registered, run as MY_USER", t_namer_add_no_sudo),
     ("view: 10:41-10:45 -- the top what and its since, the slow listing, the disk, 4 records of 5", t_view_case),
     ("view: a minute recorded twice -- the header's count is the last line's", t_view_twice),
     ("view: since before the span, and after a break", t_since),
