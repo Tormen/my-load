@@ -1725,7 +1725,7 @@ def fda_launcher(target: str) -> tuple[str, bool]:
     m = FDA_STATUS.fullmatch(p.stdout.strip())
     if p.returncode != 0 or not m or m[1] != NAME or m[5] != launcher:
         err("041", f"my-fda -V status {NAME} does not describe {launcher} [rc {p.returncode}] [{p.stdout.strip()}]")
-    if m[2] != target or m[3]:
+    if os.path.realpath(m[2]) != os.path.realpath(target) or m[3]:     # a link to this file is this program
         warn(f"{launcher} runs {m[2]}{f' as {m[3]}' if m[3] else ''}, not {target} as root -- the collector runs "
              f"without it; to rebuild it: my-fda destroy {NAME} go, then {NAME} --install, then grant it again")
         return target, False
@@ -3451,6 +3451,15 @@ def t_install_fda(t: T) -> None:
     rc, o, _ = t.run("--install", plant=plant)
     t.is_("granted: rc 0, nothing to change, nothing created", (rc, o.splitlines()[-1][:41], fda_calls(t)),
           (0, " >>> my-load --install: nothing to change", ["launcher", "status"]))
+    link = t.p("fda", "link-bin", NAME)     # ada's: the launcher runs /LINKS/bin/my-load -> ../global/bin/my-load
+    os.makedirs(os.path.dirname(link))
+    os.symlink(os.path.realpath(__file__), link)
+    with open(t.p("fda", "target"), "w") as fh:
+        fh.write(link)
+    rc, o, e = t.run("--install", plant=plant)
+    t.is_("ADVERSARIAL: the launcher runs a link to this very my-load (ada, 2026-12-17 01:32: /LINKS/bin/my-load, "
+          "--install run as /LINKS/global/bin/my-load) -- the same program: the collector stays on it, rc 0",
+          (rc, program_of(t), o.splitlines()[-1][:41], e), (0, launcher, " >>> my-load --install: nothing to change", ""))
     with open(t.p("fda", "target"), "w") as fh:
         fh.write("/usr/local/bin/other")
     rc, o, e = t.run("--install", plant=plant)
