@@ -100,7 +100,7 @@ to its nearest ticket ancestor and writes each ticket's cores to `<records>/meas
 the ticket was granted before the measured minute began and the measure is under two `EVERY` old. So a session
 started with `--cores 0` counts what it really uses, and a run inside a run counts once, in its own ticket. Nobody
 waits on 0-core runs alone, though: they promise no end, so beside them a request for the whole budget would never
-start. A
+start. Their measured use can then push the total past `CPU_MAX`, into the cores it leaves free. A
 ticket counts only while its process runs with the start and the user it was written with: a run that died, or a
 pid reused, holds nothing, and the next `run` removes its file. Ctrl-C while waiting gives the place up (rc 130).
 A tickets' folder `run` cannot take a ticket in -- none (`ERROR 043`), not as `--install` makes it (`ERROR 048`),
