@@ -136,6 +136,10 @@ NAMER_USER=""
 
 ## how long one namer may take
 NAMER_TO="10s"
+
+## the share of this host's cores all my-* work may take together: `my-load run` waits until
+## it has room, `my-load budget` shows it ("67%"); empty: no budget, run starts at once
+CPU_MAX=""
 """
 
 ASSIGN: Final = re.compile(r'^[ \t]*([A-Za-z_][A-Za-z0-9_]*)="([^"$`]*)"[ \t]*$', re.M)
@@ -201,6 +205,7 @@ class Conf:
     namers: tuple[str, ...]
     namer_user: str                 # NAMER_USER, else the site's MY_USER
     namer_to: float
+    cpu_max: float                  # CPU_MAX as a share of 1; 0.0: no budget
     records: str                    # DATA_BASE_DIR/my-load
     logs: str                       # LOG_BASE_DIR/my-load
     host: str
@@ -232,6 +237,16 @@ def duration(v: str, key: str) -> int:
     if not m:
         err("006", f'{key}="{v}": a duration -- 30s, 1m, 2h, 14d')
     return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def share(v: str, key: str) -> float:
+    """KEY's "NN%" as a share of 1, 1% to 100%; empty: 0.0, no budget."""
+    if not v.strip():
+        return 0.0
+    m = re.fullmatch(r"(\d{1,3})%", v.strip())
+    if not m or not 1 <= int(m.group(1)) <= 100:
+        err("042", f'{key} "{v}" is no share -- a percent from 1% to 100%, e.g. "67%"; empty: no budget')
+    return int(m.group(1)) / 100
 
 
 def dur_word(s: float) -> str:
@@ -269,6 +284,7 @@ def read_conf() -> Conf:
     env = os.environ.get(CONFIG_ENV, "")
     return Conf(every=every, keep=keep // 86400, volumes=lines_of(kv["VOLUMES"]), namers=lines_of(kv["NAMERS"]),
                 namer_user=kv["NAMER_USER"].strip() or site.user, namer_to=float(duration(kv["NAMER_TO"], "NAMER_TO")),
+                cpu_max=share(kv["CPU_MAX"], "CPU_MAX"),
                 records=f"{site.data}/{NAME}", logs=f"{site.logs}/{NAME}",
                 host=site.host or socket.gethostname().split(".")[0],
                 local=env or (f"{site.local}/{NAME}.conf" if site.local else ""), files=tuple(files))
@@ -1315,11 +1331,25 @@ def fda_launcher(target: str) -> tuple[str, bool]:
 
 def cmd_install(c: Conf) -> int:
     """The collector's LaunchDaemon (StartInterval EVERY; 0 removes it), through its Full Disk Access
-    launcher, and the records' folder. rc 1 when the collector runs without Full Disk Access."""
+    launcher; the records' folder and in it the tickets' folder `run`, which `run` needs whatever EVERY
+    says. rc 1 when the collector runs without Full Disk Access."""
     needs_root(f"{NAME} --install")
     path = os.path.join(launchd_dir, f"{LABEL}.plist")
     out(f" >>> {NAME} --install: the collector, as root, every {dur_word(c.every) if c.every else '0 (none)'}")
     did, access = False, True
+    tickets = os.path.join(c.records, "run")
+    for d, mode, why in ((c.records, 0o755, "every user reads the records"), (c.logs, 0o755, "the collector's log"),
+                         (tickets, 0o1777, "every user's tickets; sticky: nobody removes another's")):
+        if not os.path.isdir(d):
+            out(f"    > {d} (made, mode {mode:o})")
+            os.makedirs(d)
+            os.chmod(d, mode)               # mkdir's mode passes the umask and drops the sticky bit
+            did = True
+        elif os.stat(d).st_mode & 0o7777 != mode:
+            out(f"    > {d} (mode {mode:o}: {why})")
+            os.chmod(d, mode)
+            did = True
+    did = write_file(os.path.join(tickets, "lock"), b"", "the tickets' lock: every user opens it to flock it") or did
     if c.every == 0:
         if run(["launchctl", "print", f"system/{LABEL}"]).returncode == 0:
             out(f"    > launchctl bootout system/{LABEL} (EVERY = 0)")
@@ -1330,15 +1360,6 @@ def cmd_install(c: Conf) -> int:
             trash(path)
             did = True
     else:
-        for d, mode in ((c.records, 0o755), (c.logs, 0o755)):
-            if not os.path.isdir(d):
-                out(f"    > {d} (made, mode {mode:o})")
-                os.makedirs(d, mode=mode)
-                did = True
-            if os.stat(d).st_mode & 0o777 != mode:
-                out(f"    > {d} (mode {mode:o}: every user reads the records)")
-                os.chmod(d, mode)
-                did = True
         program, access = fda_launcher(os.path.abspath(__file__))
         data = plistlib.dumps({
             "Label": LABEL, "ProgramArguments": [program, "collect"],
@@ -2443,6 +2464,16 @@ def t_config(t: T) -> None:
           (rc, got), (0, 'NAMERS="a\nb c\nx"\n'))
 
 
+def t_conf_cpu_max(t: T) -> None:
+    t.is_("CPU_MAX: \"67%\" is 0.67, empty no budget, 100% the whole", (share("67%", "CPU_MAX"),
+          share("", "CPU_MAX"), share(" 100% ", "CPU_MAX")), (0.67, 0.0, 1.0))
+    for v in ("2/3", "0%", "101%", "67", "0.67"):
+        t.conf(f'CPU_MAX="{v}"\n')
+        rc, _, e = t.run("last")
+        t.is_(f"ADVERSARIAL: CPU_MAX \"{v}\" is refused at the boundary: ERROR 042, rc 1",
+              (rc, e.split(":")[0]), (1, "ERROR 042"))
+
+
 def t_site_dangling(t: T) -> None:
     os.remove(t.p("site.conf"))
     os.symlink(t.p("nowhere"), t.p("site.conf"))
@@ -3013,6 +3044,10 @@ def t_install(t: T) -> None:
           (rc, pl.get("StartInterval"), cast("list[str]", pl.get("ProgramArguments"))[1:], os.path.exists(t.p("loaded"))),
           (0, 60, ["collect"], True))
     t.is_("...the records' folder, every user's to read", oct(os.stat(t.records()).st_mode & 0o777), "0o755")
+    lock = os.path.join(t.records(), "run", "lock")
+    t.is_("...the tickets' folder in it, every user's to write, sticky; its lock every user's to read",
+          (oct(os.stat(os.path.join(t.records(), "run")).st_mode & 0o7777), oct(os.stat(lock).st_mode & 0o777)),
+          ("0o1777", "0o644"))
     with open(calls) as fh:
         n = fh.read().count("bootstrap")
     rc, o, _ = t.run("--install", plant=plant)
@@ -3025,6 +3060,12 @@ def t_install(t: T) -> None:
     t.is_("EVERY 0: unloaded, its file into the trash",
           (rc, os.path.exists(path), os.path.exists(t.p("trashed", f"{LABEL}.plist")), os.path.exists(t.p("loaded"))),
           (0, False, True, False))
+    os.chmod(os.path.join(t.records(), "run"), 0o755)
+    os.remove(lock)
+    rc, o, _ = t.run("--install", plant=plant)
+    t.is_("ADVERSARIAL: EVERY 0 still mends the tickets' folder `run` needs -- its mode, its lock",
+          (rc, oct(os.stat(os.path.join(t.records(), "run")).st_mode & 0o7777), os.path.exists(lock)),
+          (0, "0o1777", True))
 
 
 def t_unexpected(t: T) -> None:
@@ -3039,6 +3080,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("T.run starts the tool as my-rollout's recorder can watch it", t_reach_child),
     ("--help, --version, a bad option, a stray word, --install not as root", t_face),
     ("config: --create-config, an unknown key, a bad line, GLOBAL then LOCAL, a value over lines", t_config),
+    ("config: CPU_MAX \"67%\" a share; \"2/3\", \"0%\", \"101%\" refused (ERROR 042)", t_conf_cpu_max),
     ("site.conf: a link to nothing is an error, not the neutral values", t_site_dangling),
     ("records: a line cut mid-write is skipped and named", t_cut_line),
     ("records: a .gz and a plain file of one span read as one", t_gz_plain),
@@ -3066,7 +3108,8 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("explain: waiting on disks, 15 doveadm one row, find older than 1h, gits' listing, users at 0 behind -V", t_explain),
     ("explain: more to run than cores; the two counts alone; across midnight; two users two rows", t_explain_adv),
     ("last: the newest record as one JSON line", t_last),
-    ("--install: the LaunchDaemon, the records' folder; a second run changes nothing; EVERY 0", t_install),
+    ("--install: the LaunchDaemon, the records' and tickets' folders; a second run changes nothing; EVERY 0",
+     t_install),
     ("--install: the collector through my-fda's launcher -- created, its grant, another program's", t_install_fda),
     ("an unexpected error: rc 1, the trace in a file", t_unexpected),
 )
