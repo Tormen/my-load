@@ -108,7 +108,9 @@ at once and takes no ticket, so it needs no `--install`.
 
 On the Mac to watch, as root: `my-load --install` -- the collector's LaunchDaemon (`my-load.collect`, every
 `EVERY`; `EVERY = 0` removes it), the records' folder and the tickets' folder `<records>/run` (mode 1777, like /tmp:
-every user's `run` puts its ticket there, and can remove only its own); a second run changes nothing. The job runs the collector
+every user's `run` puts its ticket there, and can remove only its own); a second run changes nothing. my-load
+needs only the owner's, the group's and the sticky bits: a site that closes its data tree to others (the house's
+my-fix-permissions: `chmod o-rwx /var/lib/mine -R`, which leaves `run` 1770) keeps that, and `--install` leaves it. The job runs the collector
 through my-fda's launcher `my-fda-my-load` (created when there is none): without Full Disk Access macOS refuses the
 listings of `/Volumes`. Its grant is a click in System Settings, so `--install` runs `my-fda add` when someone is
 at the terminal, else says the command -- as root, at the Mac's screen (Screen Sharing works) -- and exits 1
