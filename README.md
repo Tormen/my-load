@@ -16,6 +16,8 @@ my-load 2h suite             # every what whose name holds "suite"
 my-load explain              # why the last hour's load was what it was
 my-load explain 2026-12-07 12:50-00:20    # an end before its start: the next day's
 my-load last                 # the newest record, its one JSON line (for tools)
+my-load budget -V            # the CPU budget: in use, free, what runs, what waits
+my-load run --cores 8 "suite my-tm" -- ./my-tm --run-tests   # starts once 8 cores are free
 ```
 
 **A what** is the name a process counts for. my-load asks each `NAMERS` command (my-ai's: `my-ai load-whats`;
@@ -80,10 +82,33 @@ minute, appended in one write; a line cut by a power loss is skipped and said. A
 and under 2 MB a kept day (ada, 2026-12-14; a minute with many processes in disk wait keeps each of their whats,
 and weighs more).
 
+**The CPU budget** keeps my-* work from crowding a Mac: `CPU_MAX` (`67%` of the cores, say) is what the work
+`my-load run` starts may use at once. `my-load run [--cores N] [--priority P] <WHAT> -- <COMMAND>` takes a ticket
+in `<records>/run` and waits in line -- the higher priority first (0-99, default 5: my-ai's levels), then the
+oldest; a request that fits beside what runs still waits behind an older one that does not -- until what runs plus
+its `N` cores (default 1) fit; then it becomes `COMMAND` (same pid, `COMMAND`'s exit status). While it waits it
+says so on stderr, once:
+
+```
+my-load: waiting for 8 cores (in use 9.4 of 12.1, CPU_MAX 67% of 18), first in line, since 18:39:02
+my-load: started after 2m14s (in use with it 9.6 of 12.1)
+```
+
+What runs counts as its `--cores`, or as the collector measured it: each minute the collector charges every process
+to its nearest ticket ancestor and writes each ticket's cores to `<records>/measured.json`; that figure counts once
+the ticket was granted before the measured minute began and the measure is under two `EVERY` old. So a session
+started with `--cores 0` counts what it really uses, and a run inside a run counts once, in its own ticket. A
+ticket counts only while its process runs with the start and the user it was written with: a run that died, or a
+pid reused, holds nothing, and the next `run` removes its file. Ctrl-C while waiting gives the place up (rc 130).
+`my-load budget` prints the budget as one JSON line for tools -- `room` is the cores a `run` of priority 5 would
+get at once -- and `-V` as a table; the view's `now` block gets a `budget` line. Without `CPU_MAX` every `run` starts
+at once, and is still listed.
+
 ## Setup
 
 On the Mac to watch, as root: `my-load --install` -- the collector's LaunchDaemon (`my-load.collect`, every
-`EVERY`; `EVERY = 0` removes it) and the records' folder; a second run changes nothing. The job runs the collector
+`EVERY`; `EVERY = 0` removes it), the records' folder and the tickets' folder `<records>/run` (mode 1777, like /tmp:
+every user's `run` puts its ticket there, and can remove only its own); a second run changes nothing. The job runs the collector
 through my-fda's launcher `my-fda-my-load` (created when there is none): without Full Disk Access macOS refuses the
 listings of `/Volumes`. Its grant is a click in System Settings, so `--install` runs `my-fda add` when someone is
 at the terminal, else says the command -- as root, at the Mac's screen (Screen Sharing works) -- and exits 1
@@ -100,6 +125,7 @@ The config, `my-load.conf`:
 |---|---|---|
 | `EVERY` | `1m` | how often the collector measures (its job's interval); `0` no collector, `my-load` then says so |
 | `KEEP` | `14d` | the days of records kept |
+| `CPU_MAX` | empty | the CPU budget: the share of the cores (`67%`, from `1%` to `100%`) the work `my-load run` starts may use at once; empty: no budget, every `run` starts at once |
 | `VOLUMES` | empty | more folders listed at each measurement, beside every mounted volume's root: the time a listing takes is what a hung disk looks like |
 | `NAMERS` | empty | commands that name processes, one a line: each reads a JSON line per process (pid, ppid, user, start, command) and prints `<pid>` TAB `<kind>` TAB `<what>` for each it knows; the first to name a process wins |
 | `NAMER_USER` | empty | the user every namer runs as (never root); empty: site.conf's `MY_USER`, the machine's main user |

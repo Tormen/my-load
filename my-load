@@ -4,32 +4,39 @@
 A collector (`my-load collect`, as root, from the LaunchDaemon `--install` sets
 up) measures once a minute and appends ONE JSON line to a day file; the view
 and `explain` only read those lines -- they start no `ps`, so they answer in a
-sandbox too, and about a time that is over. Stdlib only: -I keeps PYTHONPATH
-and the user's site out, -S skips site.
+sandbox too, and about a time that is over. `my-load run` lets my-* work in
+only while the host's CPU budget (CPU_MAX) has room; `my-load budget` shows it.
+Stdlib only: -I keeps PYTHONPATH and the user's site out, -S skips site.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import dataclasses
 import datetime
+import errno
+import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 import plistlib
 import pwd
 import re
+import select
 import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, NoReturn, Protocol, cast
 
@@ -44,6 +51,7 @@ site_conf = "/LINKS/default/site.conf"      # the one site path this tool knows
 launchd_dir = "/Library/LaunchDaemons"
 ps_path = "/bin/ps"
 list_to = 20.0                              # a listing not back by then is recorded as None
+poll_s = 2.0                                # run's wait between two looks at the line
 
 
 def now_s() -> float:
@@ -52,6 +60,10 @@ def now_s() -> float:
 
 def is_root() -> bool:
     return os.geteuid() == 0
+
+
+def host_cores() -> int:
+    return os.cpu_count() or 1
 
 
 # ---------------------------------------------------------------------------
@@ -706,7 +718,7 @@ class MacSource:
         return arr[0] + arr[1] + arr[3], arr[0] + arr[1] + arr[2] + arr[3]
 
     def cores(self) -> int:
-        return os.cpu_count() or 1
+        return host_cores()
 
     def loadavg(self) -> tuple[float, float, float]:
         return os.getloadavg()
@@ -998,9 +1010,14 @@ def state_read(path: str) -> LoadState | None:
 
 
 def state_write(path: str, s: LoadState) -> None:
-    d = {"t": s.t, "ticks": list(s.ticks), "disks": {k: list(v) for k, v in s.disks.items()},
-         "procs": {str(k): [v.start, v.ppid, round(v.cpu, 4), v.read, v.written] for k, v in s.procs.items()},
-         "disk_of": s.disk_of}
+    json_replace(path, {"t": s.t, "ticks": list(s.ticks), "disks": {k: list(v) for k, v in s.disks.items()},
+                        "procs": {str(k): [v.start, v.ppid, round(v.cpu, 4), v.read, v.written]
+                                  for k, v in s.procs.items()},
+                        "disk_of": s.disk_of})
+
+
+def json_replace(path: str, d: object) -> None:
+    """D as compact JSON into PATH, through a temp file and a rename: a reader sees the old or the new."""
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as fh:
         json.dump(d, fh, separators=(",", ":"))
@@ -1041,9 +1058,12 @@ def commonest(items: Iterable[str]) -> str:
     return got.most_common(1)[0][0] if got else ""
 
 
+START_SLACK: Final = 1.5                    # s: ps's start is to the second
+
+
 def same_proc(p: Proc | None, old: Seen) -> bool:
-    """P is the process OLD was: it runs, and with the same start (ps's start is to the second)."""
-    return p is not None and abs(p.start - old.start) < 1.5
+    """P is the process OLD was: it runs, and with the same start."""
+    return p is not None and abs(p.start - old.start) < START_SLACK
 
 
 def rises(rows: list[Proc], prev: LoadState) -> dict[int, float]:
@@ -1215,6 +1235,10 @@ def cmd_collect(c: Conf) -> int:
         PHASE[0] = "storing the record"
         load_store(c.records, rec, c.keep)
         state_write(state_path, look.state)
+        d = os.path.join(c.records, "run")
+        if rec.span > 0 and os.path.isdir(d):
+            PHASE[0] = "measuring the tickets"
+            measured_write(os.path.join(c.records, "measured.json"), measured(look, tickets(d, rec.cores)))
     finally:
         os.rmdir(lock)
     for path in rec.refused:
@@ -1231,6 +1255,380 @@ def cmd_collect(c: Conf) -> int:
             f"{n} what{'' if n == 1 else 's'} over 1% of a core, {time.monotonic() - t0:.2f} s"
             + "".join(f"; {f}" for f in failed))
     return 0
+
+
+# ---------------------------------------------------------------------------
+# the CPU budget: run's tickets, the line, the collector's measure
+
+TICKET_RE: Final = re.compile(r"(\d{1,10})\.[0-9a-f]{16}", re.ASCII)
+TEMP_RE: Final = re.compile(r"\.(\d{1,10})\.[0-9a-f]{16}\.tmp", re.ASCII)
+PRIORITY_MAX: Final = 99
+PROC_PIDTBSDINFO: Final = 3
+BSDINFO_SIZE: Final = 136                   # proc_bsdinfo: pbi_uid the uint32 at 20, pbi_start_tv{sec,usec} at 120, 128
+UNSEEN: Final = (-1, -1.0)                  # pid_info: macOS would not say
+
+
+def pid_info(pid: int) -> tuple[int, float] | None:
+    """PID's (uid, start to the microsecond); None: no such process; UNSEEN: macOS refused to say (another
+    user's process, asked from a sandbox) -- it may run."""
+    lib = libsys()
+    buf = ctypes.create_string_buffer(BSDINFO_SIZE)
+    if lib.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.cast(buf, ctypes.c_void_p), BSDINFO_SIZE) != BSDINFO_SIZE:
+        return None if ctypes.get_errno() == errno.ESRCH else UNSEEN
+    raw = buf.raw
+    return (int.from_bytes(raw[20:24], "little"),
+            int.from_bytes(raw[120:128], "little") + int.from_bytes(raw[128:136], "little") / 1e6)
+
+
+@dataclass(frozen=True)
+class Ticket:
+    """One `my-load run`: its place in line, then its grant -- the file <records>/run/<pid>.<16 hex>,
+    one tab-separated line `pid start what cores priority asked granted` (`-`: waiting)."""
+    name: str
+    pid: int
+    start: float                            # the pid's start, as pid_info says it
+    uid: int                                # the file's owner, never its content
+    what: str
+    cores: int
+    priority: int
+    asked: float
+    granted: float | None                   # None: waiting
+
+    def key(self) -> tuple[int, float, str]:
+        """The line's order: the higher priority first, then the oldest."""
+        return (-self.priority, self.asked, self.name)
+
+
+def ticket_line(t: Ticket) -> str:
+    return "\t".join((str(t.pid), f"{t.start:.6f}", re.sub(r"[\t\r\n]", " ", t.what), str(t.cores),
+                      str(t.priority), f"{t.asked:.3f}", "-" if t.granted is None else f"{t.granted:.3f}")) + "\n"
+
+
+def ticket_put(d: str, t: Ticket) -> None:
+    """T into D: a temp file every user may read, renamed over T's file -- a reader sees the old or the new."""
+    tmp = os.path.join(d, f".{t.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    try:
+        os.fchmod(fd, 0o644)                # past the umask: every user's run counts it
+        os.write(fd, ticket_line(t).encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, os.path.join(d, t.name))
+
+
+def ticket_read(d: str, name: str, cores: int) -> Ticket | None:
+    """The ticket in D/NAME, opened O_NOFOLLOW, its uid from fstat, every field bounded (CORES: the
+    host's); None for a file that is not one (a temp, a link, a forgery, one removed meanwhile)."""
+    if not TICKET_RE.fullmatch(name):
+        return None
+    try:
+        fd = os.open(os.path.join(d, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        data = os.read(fd, 4096) if stat.S_ISREG(st.st_mode) else b""
+    finally:
+        os.close(fd)
+    f = data.decode(errors="replace").rstrip("\n").split("\t")
+    try:
+        pid, start, what, n, prio, asked = int(f[0]), float(f[1]), f[2], int(f[3]), int(f[4]), float(f[5])
+        granted = None if f[6] == "-" else float(f[6])
+    except (ValueError, IndexError):
+        return None
+    if len(f) != 7 or name.split(".")[0] != str(pid) or not 0 <= n <= cores or not 0 <= prio <= PRIORITY_MAX:
+        return None
+    return Ticket(name, pid, start, st.st_uid, what, n, prio, asked, granted)
+
+
+def alive(t: Ticket) -> bool:
+    """T's owner runs: its pid, with T's start and the file's owner as its user -- a pid reused, or a
+    file naming another user's process, is no live ticket. A pid macOS will not describe may run: kept."""
+    info = pid_info(t.pid)
+    if info is None:
+        return False
+    return info == UNSEEN or (info[0] == t.uid and abs(info[1] - t.start) < 0.001)
+
+
+def tickets(d: str, cores: int, prune: bool = False) -> list[Ticket]:
+    """The live tickets in D. PRUNE (only under D's lock) removes a dead one's file, and a temp its
+    writer left, where this user may: in the sticky folder another user's waits for its owner or root."""
+    got: list[Ticket] = []
+    for name in sorted(os.listdir(d)):
+        t = ticket_read(d, name, cores)
+        if t is not None and alive(t):
+            got.append(t)
+            continue
+        m = TEMP_RE.fullmatch(name)
+        if prune and (t is not None or (m is not None and pid_info(int(m.group(1))) is None)):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(d, name))
+    return got
+
+
+@contextlib.contextmanager
+def flocked(fd: int) -> Generator[None]:
+    """The tickets' folder's lock: one admission at a time."""
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@dataclass(frozen=True)
+class Measured:
+    """The collector's last measure of the tickets: each one's tree over its look, in cores."""
+    t: float
+    span: float
+    cores: dict[str, float]                 # ticket name -> cores
+
+
+def measured(look: Look, live: list[Ticket]) -> Measured:
+    """Each live ticket's own tree over LOOK: every process charged to its NEAREST ticket ancestor (by
+    ppid), so a run inside a run counts once, in its own ticket; a process outside every tree, nowhere."""
+    procs = look.state.procs
+    by_pid = {t.pid: t for t in live if t.pid in procs and abs(procs[t.pid].start - t.start) < START_SLACK}
+    got = {t.name: 0.0 for t in by_pid.values()}
+    for pid, cpu in look.rise.items():
+        q, seen = pid, set[int]()
+        while q not in by_pid and q in procs and q not in seen:
+            seen.add(q)
+            q = procs[q].ppid
+        if q in by_pid:
+            got[by_pid[q].name] += cpu
+    return Measured(look.state.t, look.rec.span, {k: round(v / look.rec.span, 3) for k, v in got.items()})
+
+
+def measured_write(path: str, m: Measured) -> None:
+    json_replace(path, {"t": m.t, "span": m.span, "cores": m.cores})
+
+
+def measured_read(path: str) -> Measured | None:
+    """The collector's last measure; None when there is none yet (no collector, never a ticket)."""
+    try:
+        with open(path) as fh:
+            d = jo(json.load(fh))
+        return Measured(jf(d["t"]), jf(d["span"]), {k: jf(v) for k, v in jo(d["cores"]).items()})
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        warn(f"{path} not read ({e}): every ticket counts as its --cores")
+        return None
+
+
+@dataclass(frozen=True)
+class Running:
+    ticket: Ticket
+    counted: float                          # cores
+    how: Literal["measured", "declared"]
+
+
+@dataclass(frozen=True)
+class Budget:
+    """The line as one look at the tickets sees it."""
+    cores: int                              # the host's
+    cap: float                              # CPU_MAX x cores; 0.0: no budget
+    running: tuple[Running, ...]
+    waiting: tuple[Ticket, ...]             # in line order
+    measured: float | None                  # the measure's time
+
+    @property
+    def used(self) -> float:
+        return sum(r.counted for r in self.running)
+
+
+def budget_of(live: list[Ticket], m: Measured | None, cpu_max: float, cores: int, now: float, every: int) -> Budget:
+    """A running ticket counts as M's figure when M measured it its whole span (granted before the
+    span began) and M is under two EVERY old; else as its --cores."""
+    def counted(t: Ticket) -> Running:
+        if (m is not None and t.name in m.cores and t.granted is not None and t.granted <= m.t - m.span
+                and now - m.t < 2 * every):
+            return Running(t, m.cores[t.name], "measured")
+        return Running(t, float(t.cores), "declared")
+    return Budget(cores, cpu_max * cores, tuple(counted(t) for t in live if t.granted is not None),
+                  tuple(sorted((t for t in live if t.granted is None), key=Ticket.key)), m.t if m else None)
+
+
+def admit(mine: Ticket, b: Budget) -> bool:
+    """MINE starts now: there is no budget, or MINE is first in line (priority, then age; a ticket that
+    could never fit holds no one up) and what runs plus MINE's cores fit CPU_MAX x cores."""
+    if b.cap <= 0:
+        return True
+    line = sorted([t for t in b.waiting if t.name != mine.name and t.cores <= b.cap + 1e-9] + [mine], key=Ticket.key)
+    return line[0].name == mine.name and b.used + mine.cores <= b.cap + 1e-9
+
+
+def room(b: Budget, now: float) -> int:
+    """The cores a run of priority 5 asking now would get at once: admit's answer, never a second rule."""
+    if b.cap <= 0:
+        return b.cores
+    n = max(0, math.floor(b.cap - b.used + 1e-9))
+    return n if admit(Ticket("~room", 0, 0.0, 0, "", n, 5, now, None), b) else 0
+
+
+def run_dir(c: Conf) -> str:
+    """The tickets' folder <records>/run, as --install makes it: ERROR 043 when it is not there, 048
+    when it is no folder of mode 1777 with its lock (tampered with, or made by hand)."""
+    d = os.path.join(c.records, "run")
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        err("043", f"run: {d} is not there -- run `{NAME} --install` as root, which makes it")
+    if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o7777 != 0o1777 or not os.path.isfile(os.path.join(d, "lock")):
+        err("048", f"run: {d} is not the tickets' folder --install makes (a folder, mode 1777, its lock in it) -- "
+                   f"run `{NAME} --install` as root")
+    return d
+
+
+def budget_now(c: Conf, d: str, prune: bool = False) -> Budget:
+    m = measured_read(os.path.join(c.records, "measured.json"))
+    cores = host_cores()
+    return budget_of(tickets(d, cores, prune), m, c.cpu_max, cores, now_s(), c.every)
+
+
+def of_cap(c: Conf, b: Budget) -> str:
+    """The raw values the cap comes from, said beside it: 'CPU_MAX 67% of 18'."""
+    return f"CPU_MAX {pct(c.cpu_max)} of {b.cores}"
+
+
+def run_words(words: list[str]) -> tuple[int, int, str, list[str]]:
+    """run's words -- [--cores N] [--priority P] <WHAT> -- <COMMAND> [<ARG>]... -- as (cores, priority,
+    what, command)."""
+    if "--" not in words or words.index("--") == len(words) - 1:
+        err("045", f"run: no command -- {NAME} run <WHAT> -- <COMMAND> [<ARG>]...")
+    i = words.index("--")
+    nums = {"--cores": 1, "--priority": 5}
+    what: list[str] = []
+    j = 0
+    while j < i:
+        w = words[j]
+        if w in nums:
+            v = words[j + 1] if j + 1 < i else ""
+            if not re.fullmatch(r"\d{1,4}", v, re.ASCII):
+                err("049", f"run: {w} '{v}' is no whole number")
+            nums[w] = int(v)
+            j += 2
+        elif w.startswith("-"):
+            err("050", f"run: unknown option '{w}' -- `{NAME} --help`")
+        else:
+            what.append(w)
+            j += 1
+    if len(what) != 1:
+        err("051", f"run: one <WHAT> before --, got {len(what)}{': ' + ' '.join(what) if what else ''}")
+    if nums["--priority"] > PRIORITY_MAX:
+        err("047", f"run: --priority {nums['--priority']} -- from 0 to {PRIORITY_MAX} (my-ai's levels; 5 normal)")
+    return nums["--cores"], nums["--priority"], what[0], words[i + 1:]
+
+
+def cmd_run(c: Conf, words: list[str]) -> int:
+    """Becomes COMMAND once the budget has room for its cores; returns only on an error or Ctrl-C."""
+    cores, priority, what, argv = run_words(words)
+    host = host_cores()
+    limit = math.floor(c.cpu_max * host + 1e-9) if c.cpu_max else host
+    if cores > limit:
+        err("044", f"--cores {cores} is more than " + (
+            f"the budget's {c.cpu_max * host:.1f} cores (CPU_MAX {pct(c.cpu_max)} of {host})" if c.cpu_max
+            else f"this host's {host} cores") + " -- it would wait forever")
+    exe = shutil.which(argv[0])
+    if exe is None:
+        err("046", f"run: '{argv[0]}' is no command it can start (not found or not executable)")
+    d = run_dir(c)
+    info = pid_info(os.getpid())
+    assert info is not None and info != UNSEEN, "a process describes itself"
+    pid = os.getpid()
+    mine = Ticket(f"{pid}.{os.urandom(8).hex()}", pid, info[1], os.geteuid(), what, cores, priority, now_s(), None)
+    word = f"{cores} core{'' if cores == 1 else 's'}"
+    PHASE[0] = f"waiting for {word}"
+    lock = os.open(os.path.join(d, "lock"), os.O_RDONLY)
+    said = False
+    try:
+        with flocked(lock):
+            for name in os.listdir(d):      # the run that exec'd into this one: this ticket replaces its
+                if name.startswith(f"{pid}.") and TICKET_RE.fullmatch(name):
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(d, name))
+            ticket_put(d, mine)
+        while True:
+            with flocked(lock):
+                b = budget_now(c, d, prune=True)
+                if admit(mine, b):
+                    ticket_put(d, dataclasses.replace(mine, granted=now_s()))
+                    break
+            if not said:
+                ahead = next((i for i, t in enumerate(b.waiting) if t.name == mine.name), 0)
+                warn(f"waiting for {word} (in use {b.used:.1f} of {b.cap:.1f}, {of_cap(c, b)}), "
+                     f"{'first' if ahead == 0 else f'{ahead} ahead'} in line, since "
+                     f"{time.strftime('%H:%M:%S', time.localtime(mine.asked))}")
+                said = True
+            time.sleep(poll_s)
+    except KeyboardInterrupt:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, mine.name))
+        warn(f"interrupted (Ctrl-C) while waiting for {word} -- nothing started, the place in line is given up")
+        return 130
+    finally:
+        os.close(lock)
+    if said or OUT.vrb:
+        how = f"after {fmt_age(now_s() - mine.asked)}" if said else "at once"
+        warn(f"started {how} (" + (f"in use with it {b.used + cores:.1f} of {b.cap:.1f})" if b.cap > 0
+                                   else "no budget: CPU_MAX empty)"))
+    PHASE[0] = f"starting {argv[0]}"
+    try:
+        os.execv(exe, argv)
+    except OSError as e:
+        err("046", f"run: '{argv[0]}' is no command it can start ({e.strerror})")
+
+
+def user_of(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def cmd_budget(c: Conf) -> int:
+    """The budget now: one JSON line for tools; -V a table for people. Read-only, any user."""
+    b = budget_now(c, run_dir(c))
+    now = now_s()
+    if not OUT.vrb:
+        out(json.dumps({
+            "t": round(now), "host": c.host, "cores": b.cores, "max": round(b.cap, 2) if b.cap > 0 else None,
+            "used": round(b.used, 2), "free": round(b.cap - b.used, 2) if b.cap > 0 else None, "room": room(b, now),
+            "measured": round(b.measured) if b.measured else None,
+            "running": [{"pid": r.ticket.pid, "user": user_of(r.ticket.uid), "what": r.ticket.what,
+                         "cores": r.ticket.cores, "counted": round(r.counted, 2), "how": r.how,
+                         "granted": round(r.ticket.granted or 0)} for r in b.running],
+            "waiting": [{"pid": t.pid, "user": user_of(t.uid), "what": t.what, "cores": t.cores,
+                         "priority": t.priority, "asked": round(t.asked)} for t in b.waiting]},
+            separators=(",", ":")))
+        return 0
+    n = f"{len(b.running)} running, {len(b.waiting)} waiting"
+    out(f" >>> CPU budget on {c.host}, {hm(now)}: {b.used:.1f} of {b.cap:.1f} cores in use ({of_cap(c, b)}), "
+        f"{b.cap - b.used:.1f} free; {n}" if b.cap > 0 else f" >>> CPU budget on {c.host}: none (CPU_MAX empty) -- {n}")
+    row = "{:<8} {:<6} {:<5} {:>5}  {:<13} {:>5}  {}"
+    for i, r in enumerate(b.running):
+        if i == 0:
+            out(row.format("running", "pid", "user", "cores", "counted", "since", "what"))
+        out(row.format("", r.ticket.pid, user_of(r.ticket.uid), r.ticket.cores, f"{r.counted:.1f} {r.how}",
+                       hm(r.ticket.granted or 0), r.ticket.what))
+    for i, t in enumerate(b.waiting):
+        if i == 0:
+            out(row.format("waiting", "pid", "user", "cores", "priority", "asked", "what"))
+        out(row.format("", t.pid, user_of(t.uid), t.cores, f"{t.priority:>8}", hm(t.asked), t.what))
+    return 0
+
+
+def budget_line(c: Conf) -> str:
+    """The view's line under `now`; empty without the tickets' folder, or without a budget and a ticket."""
+    d = os.path.join(c.records, "run")
+    if not os.path.isdir(d):
+        return ""
+    b = budget_now(c, d)
+    if b.cap <= 0:
+        return f"budget  none (CPU_MAX empty), {len(b.running)} running" if b.running else ""
+    return (f"budget  {b.used:.1f} of {b.cap:.1f} cores (CPU_MAX {pct(c.cpu_max)}), "
+            f"{len(b.running)} running, {len(b.waiting)} waiting")
 
 
 # ---------------------------------------------------------------------------
@@ -1644,15 +2042,16 @@ def chain(w: WhatRow) -> str:
     return "".join(f" < {display(x)}" for x in (w.parent, w.grandparent) if x)
 
 
-def load_now(r: LoadRecord, now: float, every: int, host: str, width: int) -> list[str]:
-    """The `now` block, from the newest record R; one line saying so when R is older than two EVERY."""
+def load_now(r: LoadRecord, now: float, every: int, host: str, width: int, budget: str = "") -> list[str]:
+    """The `now` block, from the newest record R and BUDGET's line; one line saying so when R is older
+    than two EVERY."""
     if now - r.t > 2 * max(every, 60):
         return [f" >>> load on {host}: no record since {time.strftime('%Y-%m-%d %H:%M', time.localtime(r.t))} "
                 f"({fmt_age(now - r.t)} ago) -- the collector is not running (EVERY = {dur_word(every) if every else '0'})"]
     v = verdict(st(r, "R"), st(r, "U"), r.cores)
     lines = [f" >>> load on {host}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(r.t))}: {fmt_load(r.load[0])}"
              + (f" -- {VERDICT_SAID[v]}" if v != "neither" else ""),
-             f"now  {counts(r)}"]
+             f"now  {counts(r)}"] + ([f"     {budget}"] if budget else [])
     top = sorted((w for w in r.whats if what_load(w, r) > 0.05), key=lambda w: -what_load(w, r))[:5]
     for w in top:
         n = f"{w.waiting:>3} waiting" if w.waiting else (f"{w.running:>3} running" if w.running else f"{w.procs:>3} procs  ")
@@ -1964,7 +2363,7 @@ def cmd_show(c: Conf, words: list[str]) -> int:
         return 0
     lines: list[str] = []
     if span.ends_now:
-        lines += load_now(recs[-1], now, every, c.host, width()) + ["", f"{span.label}: {n}"]
+        lines += load_now(recs[-1], now, every, c.host, width(), budget_line(c)) + ["", f"{span.label}: {n}"]
     else:
         lines.append(f" >>> load on {c.host}, {span.label}: {n}, {recs[-1].cores} cores")
     lines += load_view(recs, span, " ".join(rest), OUT.vrb, width(), every, earlier_of(c))
@@ -2047,6 +2446,8 @@ USAGE: Final = """\
 Usage: my-load [-V] [-D] [<SPAN>] [<WHAT>]
        my-load explain [-V] [-D] [<SPAN>]
        my-load last
+       my-load budget [-V]
+       my-load run [--cores <N>] [--priority <P>] <WHAT> -- <COMMAND> [<ARG>]...
        my-load collect                  (root; the collector's job)
        my-load --install                (root)
        my-load namer [-V]
@@ -2067,6 +2468,13 @@ records, a line a minute (EVERY); it starts no ps.
               that ran or waited, their volume, age, what and
               user, each volume's latency; -V: each process
   last        the newest record, as its one JSON line (for tools)
+  budget      the CPU budget (CPU_MAX): in use, free, the room a
+              run would get now, what runs and what waits, as one
+              JSON line (for tools); -V: a table
+  run         becomes COMMAND once the budget has room for <N> cores
+              (default 1; 0: counted only as measured); waits in line
+              -- higher <P> first (0-99, default 5), then the
+              oldest -- and says so on stderr
   collect     one measurement appended to today's records
   --install   sets up the collector's LaunchDaemon (EVERY; 0 removes
               it), run through my-fda's launcher my-fda-my-load for
@@ -2079,8 +2487,9 @@ records, a line a minute (EVERY); it starts no ps.
   -V          also the whats under 1%, memory level and swap
   -D          debug: each command run, each file read
 
-Exit: 0 shown or done; 1 no records, --install with the collector
-      lacking Full Disk Access, or an error (ERROR NNN).
+Exit: 0 shown or done; run: COMMAND's own; 1 no records, --install
+      with the collector lacking Full Disk Access, or an error
+      (ERROR NNN); 130 Ctrl-C.
 """
 
 
@@ -2118,7 +2527,7 @@ def main(argv: Sequence[str], log_root: str = "") -> int:
         return internal_error(log_root)
 
 
-VERBS: Final = ("explain", "last", "collect", "namer")
+VERBS: Final = ("explain", "last", "budget", "run", "collect", "namer")
 
 
 def _main(args: list[str]) -> int:
@@ -2126,7 +2535,10 @@ def _main(args: list[str]) -> int:
     OUT.vrb = OUT.dbg = False
     PHASE[0] = "reading the arguments"
     rest: list[str] = []
-    for a in args:
+    for i, a in enumerate(args):
+        if a == "--":                       # run's COMMAND: its own -V and -D are its own
+            rest += args[i:]
+            break
         if a == "-V":
             OUT.vrb = True
         elif a == "-D":
@@ -2161,7 +2573,7 @@ def _main(args: list[str]) -> int:
         err("034", f"no such option '{verb}' -- you mean `{NAME} {verb[2:]}`")
     if verb.startswith("-") and verb != "--install":
         err("035", f"unknown option '{verb}' -- `{NAME} --help`")
-    if verb in ("last", "collect", "--install") and vargs:
+    if verb in ("last", "budget", "collect", "--install") and vargs:
         err("036", f"'{verb}' takes no argument: {' '.join(vargs)}")
     if verb == "namer" and vargs[:1] not in ([], ["add"]):
         err("037", f"namer: '{vargs[0]}' -- {NAME} namer lists NAMERS, {NAME} namer add <COMMAND> adds one")
@@ -2172,6 +2584,8 @@ def _main(args: list[str]) -> int:
         "": lambda: cmd_show(c, vargs),
         "explain": lambda: cmd_explain(c, vargs),
         "last": lambda: cmd_last(c),
+        "budget": lambda: cmd_budget(c),
+        "run": lambda: cmd_run(c, vargs),
         "collect": lambda: cmd_collect(c),
         "namer": lambda: cmd_namer_add(c, vargs[1:]) if vargs else cmd_namers(c),
         "--install": lambda: cmd_install(c),
@@ -2185,8 +2599,8 @@ def _main(args: list[str]) -> int:
 def test_plant(spec: str) -> None:
     """What a test plants in the tool it runs: site=<file> the site file, src=<file> the machine,
     root (is root), now=<epoch>, ps=<program> the ps a look would start, launchd=<dir>, listto=<s>,
-    boom (an exception nothing expects)."""
-    global site_conf, launchd_dir, ps_path, list_to, source, is_root, now_s, cmd_show
+    cores=<n> this host's, poll=<s> run's wait, boom (an exception nothing expects)."""
+    global site_conf, launchd_dir, ps_path, list_to, poll_s, source, is_root, now_s, host_cores, cmd_show
     key, _, val = spec.partition("=")
     if key == "site":
         site_conf = val
@@ -2202,6 +2616,10 @@ def test_plant(spec: str) -> None:
         launchd_dir = val
     elif key == "listto":
         list_to = float(val)
+    elif key == "cores":
+        host_cores = lambda: int(val)               # noqa: E731
+    elif key == "poll":
+        poll_s = float(val)
     elif key == "boom":
         def boom(c: Conf, words: list[str]) -> int:
             raise ZeroDivisionError("planted by the test")
@@ -3074,6 +3492,310 @@ def t_unexpected(t: T) -> None:
           (rc, e.count("\n"), "internal error" in e, os.path.exists(t.p("log", f"{NAME}.trace"))), (1, 1, True, True))
 
 
+# --- the CPU budget: real processes hold the tickets, so liveness is macOS's own answer
+
+BUDGET_CONF: Final = 'CPU_MAX="67%"\n'
+BUDGET_PLANT: Final = "cores=18,poll=0.1"
+
+
+def tickets_dir(t: T) -> str:
+    """The tickets' folder as --install makes it, in the test's records."""
+    d = os.path.join(t.records(), "run")
+    os.makedirs(d, exist_ok=True)
+    os.chmod(d, 0o1777)
+    with open(os.path.join(d, "lock"), "a"):
+        pass
+    return d
+
+
+class Held:
+    """Real processes (sleep) holding tickets of their own; ended by end()."""
+
+    def __init__(self, t: T) -> None:
+        self.t = t
+        self.procs: list[subprocess.Popen[bytes]] = []
+
+    def ticket(self, cores: int, granted: float | None, what: str = "held", priority: int = 5,
+               asked: float = 0.0, start_off: float = 0.0, write: bool = True) -> Ticket:
+        p = subprocess.Popen(["sleep", "60"])
+        self.procs.append(p)
+        info = pid_info(p.pid)
+        assert info is not None and info != UNSEEN
+        tk = Ticket(f"{p.pid}.{os.urandom(8).hex()}", p.pid, info[1] + start_off, os.geteuid(), what, cores,
+                    priority, asked or now_s(), granted)
+        if write:
+            ticket_put(tickets_dir(self.t), tk)
+        return tk
+
+    def end(self, tk: Ticket | None = None) -> None:
+        for p in self.procs:
+            if tk is None or p.pid == tk.pid:
+                p.kill()
+                p.wait()
+
+
+def err_line(p: subprocess.Popen[bytes], secs: float = 10.0) -> str:
+    """P's first stderr line, or what came within SECS."""
+    assert p.stderr is not None
+    buf, end = b"", time.monotonic() + secs
+    while b"\n" not in buf and time.monotonic() < end:
+        if select.select([p.stderr], [], [], 0.1)[0]:
+            chunk = os.read(p.stderr.fileno(), 4096)
+            if not chunk:
+                break
+            buf += chunk
+    return buf.decode(errors="replace").split("\n")[0]
+
+
+def finish(p: subprocess.Popen[bytes], secs: float = 10.0) -> tuple[int | None, str, str]:
+    """P's end: (rc, stdout, the rest of stderr); rc None when it was still running after SECS (killed)."""
+    try:
+        o, e = p.communicate(timeout=secs)
+        return p.returncode, o.decode(errors="replace"), e.decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        p.kill()
+        o, e = p.communicate()
+        return None, o.decode(errors="replace"), e.decode(errors="replace")
+
+
+def budget_json(t: T, plant: str = BUDGET_PLANT) -> dict[str, object]:
+    rc, o, e = t.run("budget", plant=plant)
+    assert rc == 0, e
+    return jo(json.loads(o))
+
+
+def pids_of(d: dict[str, object], key: str) -> list[int]:
+    return [ji(jo(x)["pid"]) for x in jl(d[key])]
+
+
+def t_budget_real_case(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    try:
+        a = h.ticket(8, now_s(), "suite py/my-rollout")
+        b = t.proc(["run", "--cores", "8", "suite py/my-ai", "--", "sh", "-c", "echo started"], plant=BUDGET_PLANT)
+        line = err_line(b)
+        t.has("ADVERSARIAL: the case of 18:39 -- the second suite's 8 cores wait while the first's 8 run "
+              "(8 + 8 > 12.06)", line, "my-load: waiting for 8 cores (in use 8.0 of 12.1, CPU_MAX 67% of 18), "
+              "first in line, since ")
+        d = budget_json(t)
+        t.is_("budget: the first suite runs, the second waits, no room; free is max - used",
+              (pids_of(d, "running"), pids_of(d, "waiting"), d["room"], d["max"], d["used"], d["free"]),
+              ([a.pid], [b.pid], 0, 12.06, 8.0, 4.06))
+        h.end(a)
+        rc, o, e = finish(b)
+        t.is_("...the first ends: the second starts, its own output and rc", (rc, o), (0, "started\n"))
+        t.has("...and says when", e, "my-load: started after ")
+    finally:
+        h.end()
+
+
+def t_run_order(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    order = t.p("order")
+    try:
+        a = h.ticket(12, now_s(), "fills the budget")
+        low = t.proc(["run", "--cores", "8", "low", "--", "sh", "-c", f"echo 5 >> {order}; sleep 1"], plant=BUDGET_PLANT)
+        t.has("priority 5, asked first: waits, first in line", err_line(low), "first in line")
+        high = t.proc(["run", "--cores", "8", "--priority", "9", "high", "--", "sh", "-c", f"echo 9 >> {order}; sleep 1"],
+                      plant=BUDGET_PLANT)
+        t.has("priority 9, asked later: first in line", err_line(high), "first in line")
+        small = t.proc(["run", "--cores", "1", "small", "--", "sh", "-c", f"sleep 0.3; echo 1 >> {order}"],
+                       plant=BUDGET_PLANT)
+        t.has("1 core: behind the two", err_line(small), "2 ahead in line")
+        h.end(a)
+        rcs = [finish(p, 20)[0] for p in (high, low, small)]
+        with open(order) as fh:
+            got = fh.read().split()
+        t.is_("ADVERSARIAL: priority 9 before 5; the 1 core that fits beside 9's 8 waits behind 5's 8 -- "
+              "the line is not jumped", (rcs, got), ([0, 0, 0], ["9", "5", "1"]))
+    finally:
+        h.end()
+
+
+def t_run_measured_counts(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    try:
+        s = h.ticket(0, now_s() - 300, "session py/my-load")
+        now = now_s()
+        measured_write(os.path.join(t.records(), "measured.json"), Measured(now - 10, 60.0, {s.name: 9.0}))
+        p = t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT)
+        line = err_line(p)
+        t.has("ADVERSARIAL: a --cores 0 session measured at 9 cores counts 9 -- 4 more wait (declared: 0 + 4 fits)",
+              line, "waiting for 4 cores (in use 9.0 of 12.1")
+        d = budget_json(t)
+        t.is_("budget: the session counted as measured", [(jo(x)["counted"], jo(x)["how"]) for x in jl(d["running"])],
+              [(9.0, "measured")])
+        p.send_signal(signal.SIGINT)
+        rc, _, e = finish(p)
+        t.is_("Ctrl-C while waiting: rc 130, the place in line given up, its ticket gone",
+              (rc, "nothing started, the place in line is given up" in e, pids_of(budget_json(t), "waiting")),
+              (130, True, list[int]()))
+    finally:
+        h.end()
+
+
+def t_run_stale_measure(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    try:
+        s = h.ticket(0, now_s() - 600, "session py/my-load")
+        mpath = os.path.join(t.records(), "measured.json")
+        measured_write(mpath, Measured(now_s() - 200, 60.0, {s.name: 9.0}))
+        rc, _, e = finish(t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT))
+        t.is_("ADVERSARIAL: a measure 200 s old (over 2 EVERY) is no measure: the session counts its 0 cores, "
+              "4 start at once", (rc, e), (0, ""))
+        late = h.ticket(0, now_s() - 5, "session granted in the span")
+        measured_write(mpath, Measured(now_s() - 2, 60.0, {s.name: 1.0, late.name: 9.0}))
+        rc, _, e = finish(t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT))
+        t.is_("ADVERSARIAL: a ticket granted inside the measure's span counts its --cores, not the part measured",
+              (rc, e), (0, ""))
+    finally:
+        h.end()
+
+
+def t_run_dead_ticket(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    try:
+        dead = h.ticket(12, now_s(), "ended without a word")
+        h.end(dead)
+        reused = h.ticket(12, now_s(), "its pid reused", start_off=-5.0)
+        d = tickets_dir(t)
+        rc, _, e = finish(t.proc(["run", "--cores", "8", "suite", "--", "true"], plant=BUDGET_PLANT), 5)
+        t.is_("ADVERSARIAL: a ticket whose owner died, and one whose pid now runs another process (another "
+              "start), hold no cores: 8 start at once", (rc, e), (0, ""))
+        t.is_("...and both files are removed", sorted(set(os.listdir(d)) & {dead.name, reused.name}), [])
+    finally:
+        h.end()
+
+
+def t_run_exec(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    tickets_dir(t)
+    inner = [sys.executable, "-I", "-S", "-B", t.p("loader.py"), os.path.realpath(__file__), t.p("log"),
+             f"site={t.p('site.conf')},{BUDGET_PLANT}"]
+    p = t.proc(["run", "--cores", "2", "x", "--", "sh", "-c", 'echo $$; "$@" budget; exit 3', "sh", *inner],
+               plant=BUDGET_PLANT)
+    rc, o, _ = finish(p)
+    pid, _, js = o.partition("\n")
+    d = jo(json.loads(js or "{}"))
+    t.is_("ADVERSARIAL: COMMAND replaces run -- its pid is run's, the budget inside it lists that pid as running; "
+          "rc COMMAND's", (rc, pid, pids_of(d, "running") if d else None), (3, str(p.pid), [p.pid]))
+    t.is_("...after it ends, its ticket is no more", pids_of(budget_json(t), "running"), [])
+
+
+def t_run_args(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    tickets_dir(t)
+    rc, o, _ = t.run("run", "x", "--", "sh", "-c", 'echo "$1 $2"', "sh", "-V", "-D", plant=BUDGET_PLANT)
+    t.is_("ADVERSARIAL: -V and -D after -- are COMMAND's own", (rc, o), (0, "-V -D\n"))
+    rc, _, e = t.run("-V", "run", "x", "--", "true", plant=BUDGET_PLANT)
+    t.is_("-V before --: run says it started at once", (rc, e), (0, "my-load: started at once (in use with it 1.0 of 12.1)\n"))
+    for words, code in ((["x"], "045"), (["x", "--"], "045"), (["x", "--", "./no-such"], "046"),
+                        (["--cores", "13", "x", "--", "true"], "044"), (["--priority", "100", "x", "--", "true"], "047"),
+                        (["--cores", "two", "x", "--", "true"], "049"), (["--fast", "x", "--", "true"], "050"),
+                        (["x", "y", "--", "true"], "051"), ([], "045")):
+        rc, _, e = t.run("run", *words, plant=BUDGET_PLANT)
+        t.is_(f"run {' '.join(words)}: ERROR {code}", (rc, e[:9]), (1, f"ERROR {code}"))
+    rc, _, e = t.run("run", "--cores", "13", "x", "--", "true", plant=BUDGET_PLANT)
+    t.has("...044 names the budget", e, "--cores 13 is more than the budget's 12.1 cores (CPU_MAX 67% of 18)")
+    os.chmod(os.path.join(t.records(), "run"), 0o755)
+    rc, _, e = t.run("run", "x", "--", "true", plant=BUDGET_PLANT)
+    t.is_("a tickets' folder not 1777: ERROR 048", (rc, e[:9]), (1, "ERROR 048"))
+    shutil.rmtree(os.path.join(t.records(), "run"))
+    rc, _, e = t.run("run", "x", "--", "true", plant=BUDGET_PLANT)
+    t.is_("no tickets' folder (never --install'ed): ERROR 043", (rc, e[:9]), (1, "ERROR 043"))
+
+
+def t_budget_none(t: T) -> None:
+    h = Held(t)
+    try:
+        h.ticket(18, now_s(), "big")
+        h.ticket(12, now_s(), "bigger still")
+        rc, o, e = finish(t.proc(["run", "--cores", "8", "suite", "--", "echo", "ran"], plant=BUDGET_PLANT), 5)
+        t.is_("ADVERSARIAL: no CPU_MAX -- run starts at once beside 30 cores declared", (rc, o, e), (0, "ran\n", ""))
+        d = budget_json(t)
+        t.is_("budget: max null, room the host's cores, both running", (d["max"], d["room"], len(jl(d["running"]))),
+              (None, 18, 2))
+    finally:
+        h.end()
+
+
+def t_ticket_forged(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    try:
+        d = tickets_dir(t)
+        real = h.ticket(12, now_s(), "real", write=False)
+        side = t.p("elsewhere")
+        with open(side, "w") as fh:
+            fh.write(ticket_line(real))
+        os.symlink(side, os.path.join(d, real.name))
+        big = h.ticket(12, now_s(), "too many", write=False)
+        with open(os.path.join(d, big.name), "w") as fh:
+            fh.write(ticket_line(dataclasses.replace(big, cores=1000)))
+        other = h.ticket(12, now_s(), "another pid's", write=False)
+        with open(os.path.join(d, f"{other.pid}.{os.urandom(8).hex()}"), "w") as fh:
+            fh.write(ticket_line(dataclasses.replace(other, pid=real.pid, start=real.start)))
+        rc, _, e = finish(t.proc(["run", "--cores", "8", "suite", "--", "true"], plant=BUDGET_PLANT), 5)
+        t.is_("ADVERSARIAL: a link named like a ticket, one claiming 1000 cores, one whose name and pid differ: "
+              "none holds a core", (rc, e), (0, ""))
+    finally:
+        h.end()
+
+
+def t_measure_tree(t: T) -> None:
+    tickets_dir(t)
+    h = Held(t)
+    try:
+        sess = h.ticket(0, now_s() - 600, "session py/my-load")
+        suite = h.ticket(8, now_s() - 300, "suite py/my-load")
+        stranger = h.ticket(0, now_s(), "stranger", write=False)
+
+        def look(k: int, child: bool) -> list[dict[str, object]]:
+            rows = [ps_row(sess.pid, 1, "claude", cpu=6.0 * k, start=sess.start),
+                    ps_row(suite.pid, sess.pid, "my-rollout --run-tests", cpu=60.0 * k,
+                           child=0.0 if child else 120.0, start=suite.start),
+                    ps_row(stranger.pid, 1, "stranger", cpu=300.0 * k, start=stranger.start)]
+            return rows + ([ps_row(99999, suite.pid, "python3 test", cpu=120.0 * k, start=1000.0)] if child else [])
+        t.collect("a", 1000.0, look(0, True), cores=18)
+        t.collect("b", 1060.0, look(1, True), cores=18)
+        m = measured_read(os.path.join(t.records(), "measured.json"))
+        t.is_("ADVERSARIAL: each ticket its own tree -- the session its own 0.1, the suite inside it its 1 + its "
+              "child's 2, the stranger in neither", m.cores if m else None, {sess.name: 0.1, suite.name: 3.0})
+        t.collect("c", 1120.0, look(2, False), cores=18)
+        m = measured_read(os.path.join(t.records(), "measured.json"))
+        t.is_("ADVERSARIAL: the child reaped -- the suite counts its own minute, the child's CPU not again",
+              m.cores.get(suite.name) if m else None, 1.0)
+    finally:
+        h.end()
+
+
+def t_budget_view(t: T) -> None:
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    try:
+        a = h.ticket(8, now_s() - 120, "suite py/my-rollout")
+        w = h.ticket(8, None, "suite py/my-ai")
+        rc, o, _ = t.run("-V", "budget", plant=BUDGET_PLANT)
+        lines = o.splitlines()
+        t.has("budget -V: the header, the raw values beside the free", lines[0],
+              "8.0 of 12.1 cores in use (CPU_MAX 67% of 18), 4.1 free; 1 running, 1 waiting")
+        t.is_("...a row each, under its own header",
+              (rc, lines[1].split()[:3], lines[2].split()[:4], lines[3].split()[:3], lines[4].split()[:4]),
+              (0, ["running", "pid", "user"], [str(a.pid), this_user(), "8", "8.0"], ["waiting", "pid", "user"],
+               [str(w.pid), this_user(), "8", "5"]))
+        now = at("2026-12-08", "00:20", 30)
+        t.put(night(now))
+        rc, o, _ = t.run(plant=f"now={now},{BUDGET_PLANT}")
+        t.has("the view: the budget under now", o, "\n     budget  8.0 of 12.1 cores (CPU_MAX 67%), 1 running, 1 waiting\n")
+    finally:
+        h.end()
+
+
 TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("the suite: every test function in the run list once, every title unique", t_suite_guard),
     ("--run-tests --list and --titles: the runner my-rollout's commit gate calls", t_runner),
@@ -3111,6 +3833,17 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("--install: the LaunchDaemon, the records' and tickets' folders; a second run changes nothing; EVERY 0",
      t_install),
     ("--install: the collector through my-fda's launcher -- created, its grant, another program's", t_install_fda),
+    ("budget: the case of 18:39 -- the second suite's 8 cores wait while the first's 8 run", t_budget_real_case),
+    ("budget: run's line -- priority first, then the oldest; a small request does not jump it", t_run_order),
+    ("budget: a session measured at 9 cores counts 9; Ctrl-C gives the place up", t_run_measured_counts),
+    ("budget: a stale measure, and one younger than the grant, count --cores", t_run_stale_measure),
+    ("budget: a dead owner's ticket and a reused pid's hold nothing and are removed", t_run_dead_ticket),
+    ("budget: run becomes COMMAND -- its pid, its rc", t_run_exec),
+    ("budget: run's words -- -V after -- is COMMAND's; ERROR 043-051", t_run_args),
+    ("budget: no CPU_MAX -- run starts at once", t_budget_none),
+    ("budget: a link, 1000 cores, a name not its pid -- no ticket", t_ticket_forged),
+    ("budget: the collector charges each ticket its own tree, a nested one apart", t_measure_tree),
+    ("budget: -V's table, the view's budget line", t_budget_view),
     ("an unexpected error: rc 1, the trace in a file", t_unexpected),
 )
 
