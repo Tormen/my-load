@@ -1548,22 +1548,22 @@ def cmd_run(c: Conf, words: list[str]) -> int:
         if OUT.vrb:
             warn("started at once (no budget: CPU_MAX empty)")
         become(exe, argv)
-    d = run_dir(c)
     info = pid_info(os.getpid())
     assert info is not None and info != UNSEEN, "a process describes itself"
     pid = os.getpid()
     mine = Ticket(f"{pid}.{os.urandom(8).hex()}", pid, info[1], os.geteuid(), what, cores, priority, now_s(), None)
     word = f"{cores} core{'' if cores == 1 else 's'}"
     PHASE[0] = f"waiting for {word}"
-    lock = os.open(os.path.join(d, "lock"), os.O_RDONLY)
+    # A tickets' folder this run cannot take a ticket in is my-load's fault, not COMMAND's: COMMAND still
+    # runs, outside the budget, and says so; budget keeps refusing, so whatever reads it sees the fault.
+    try:
+        d, lock = ticket_taken(c, mine)
+    except Err as e:
+        untracked(f"ERROR {e.code}: {e.msg}", exe, argv)
+    except OSError as e:
+        untracked(f"{e.strerror}: {e.filename}", exe, argv)
     said = False
     try:
-        with flocked(lock):
-            for name in os.listdir(d):      # the run that exec'd into this one: this ticket replaces its
-                if name.startswith(f"{pid}.") and TICKET_RE.fullmatch(name):
-                    with contextlib.suppress(OSError):
-                        os.remove(os.path.join(d, name))
-            ticket_put(d, mine)
         while True:
             with flocked(lock):
                 b = budget_now(c, d, prune=True)
@@ -1590,6 +1590,29 @@ def cmd_run(c: Conf, words: list[str]) -> int:
     become(exe, argv)
 
 
+def ticket_taken(c: Conf, mine: Ticket) -> tuple[str, int]:
+    """MINE written into the tickets' folder, replacing the ticket of the run that exec'd into this one: the
+    folder, and its lock open. Err 043 or 048 (run_dir), OSError when this user cannot take a ticket there."""
+    d = run_dir(c)
+    lock = os.open(os.path.join(d, "lock"), os.O_RDONLY)
+    try:
+        with flocked(lock):
+            for name in os.listdir(d):
+                if name.startswith(f"{mine.pid}.") and TICKET_RE.fullmatch(name):
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(d, name))
+            ticket_put(d, mine)
+    except BaseException:
+        os.close(lock)
+        raise
+    return d, lock
+
+
+def untracked(why: str, exe: str, argv: list[str]) -> NoReturn:
+    warn(f"WARNING: started untracked, outside the CPU budget -- {why}")
+    become(exe, argv)
+
+
 def become(exe: str, argv: list[str]) -> NoReturn:
     """Replaces this process with COMMAND: its pid stays the ticket's, its rc is COMMAND's."""
     PHASE[0] = f"starting {argv[0]}"
@@ -1608,7 +1631,7 @@ def user_of(uid: int) -> str:
 
 def cmd_budget(c: Conf) -> int:
     """The budget now: one JSON line for tools; -V a table for people. Read-only, any user. It refuses
-    where run would: with CPU_MAX, a host never --install'ed is ERROR 043."""
+    where run falls open: with CPU_MAX, a host never --install'ed is ERROR 043."""
     b = budget_now(c, run_dir(c) if c.cpu_max else os.path.join(c.records, "run"))
     now = now_s()
     if not OUT.vrb:
@@ -2495,7 +2518,9 @@ records, a line a minute (EVERY); it starts no ps.
   run         becomes COMMAND once the budget has room for <N> cores
               (default 1; 0: counted only as measured); waits in line
               -- higher <P> first (0-99, default 5), then the
-              oldest -- and says so on stderr
+              oldest -- and says so on stderr; a tickets' folder it
+              cannot take a ticket in: COMMAND at once, untracked,
+              with one WARNING on stderr
   collect     one measurement appended to today's records
   --install   sets up the collector's LaunchDaemon (EVERY; 0 removes
               it), run through my-fda's launcher my-fda-my-load for
@@ -3752,15 +3777,30 @@ def t_run_args(t: T) -> None:
         t.is_(f"run {' '.join(words)}: ERROR {code}", (rc, e[:9]), (1, f"ERROR {code}"))
     rc, _, e = t.run("run", "--cores", "13", "x", "--", "true", plant=BUDGET_PLANT)
     t.has("...044 names the budget", e, "--cores 13 is more than the budget's 12.1 cores (CPU_MAX 67% of 18)")
-    os.chmod(os.path.join(t.records(), "run"), 0o755)
-    rc, _, e = t.run("run", "x", "--", "true", plant=BUDGET_PLANT)
-    t.is_("a tickets' folder no group writes (755): ERROR 048, its mode beside it", (rc, e[:9], "[mode 755]" in e),
-          (1, "ERROR 048", True))
-    shutil.rmtree(os.path.join(t.records(), "run"))
-    rc, _, e = t.run("run", "x", "--", "true", plant=BUDGET_PLANT)
-    t.is_("no tickets' folder (never --install'ed): ERROR 043", (rc, e[:9]), (1, "ERROR 043"))
+    untracked = f"{NAME}: WARNING: started untracked, outside the CPU budget -- "
+    rd = os.path.join(t.records(), "run")
+    os.chmod(os.path.join(rd, "lock"), 0)
+    rc, o, e = t.run("run", "x", "--", "echo", "ran", plant=BUDGET_PLANT)
+    t.is_("ADVERSARIAL: a lock this user may not open: COMMAND runs, untracked, one WARNING naming the lock",
+          (rc, o, e.startswith(untracked + "Permission denied: ") and e.rstrip().endswith("/lock"), e.count("\n")),
+          (0, "ran\n", True, 1))
+    os.chmod(os.path.join(rd, "lock"), 0o640)
+    os.chmod(rd, 0o755)
+    before = sorted(os.listdir(rd))     # the lock and the tickets of the runs above, which ended
+    rc, o, e = t.run("run", "--cores", "0", "x", "--", "sh", "-c", "echo ran; exit 3", plant=BUDGET_PLANT)
+    t.is_("ADVERSARIAL: ada 2026-12-17 09:35 -- a tickets' folder not as --install makes it (755): 'run --cores 0 x "
+          "-- COMMAND' runs it, COMMAND's rc, one WARNING with ERROR 048 and the mode",
+          (rc, o, e.startswith(untracked + "ERROR 048: ") and "[mode 755]" in e, e.count("\n")), (3, "ran\n", True, 1))
+    t.is_("...and puts no ticket", sorted(os.listdir(rd)), before)
     rc, _, e = t.run("budget", plant=BUDGET_PLANT)
-    t.is_("...and budget there with CPU_MAX: ERROR 043 too", (rc, e[:9]), (1, "ERROR 043"))
+    t.is_("...and budget there still refuses: ERROR 048, its mode beside it", (rc, e[:9], "[mode 755]" in e),
+          (1, "ERROR 048", True))
+    shutil.rmtree(rd)
+    rc, o, e = t.run("run", "x", "--", "echo", "ran", plant=BUDGET_PLANT)
+    t.is_("no tickets' folder (never --install'ed): COMMAND runs, one WARNING with ERROR 043",
+          (rc, o, e.startswith(untracked + "ERROR 043: "), e.count("\n")), (0, "ran\n", True, 1))
+    rc, _, e = t.run("budget", plant=BUDGET_PLANT)
+    t.is_("...and budget there with CPU_MAX: ERROR 043", (rc, e[:9]), (1, "ERROR 043"))
 
 
 def t_budget_none(t: T) -> None:
@@ -3905,7 +3945,8 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("budget: a stale measure, and one younger than the grant, count --cores", t_run_stale_measure),
     ("budget: a dead owner's ticket and a reused pid's hold nothing and are removed", t_run_dead_ticket),
     ("budget: run becomes COMMAND -- its pid, its rc", t_run_exec),
-    ("budget: run's words -- -V after -- is COMMAND's; ERROR 043-051", t_run_args),
+    ("budget: run's words -- -V after -- is COMMAND's; ERROR 044-051; a broken tickets' folder runs COMMAND untracked",
+     t_run_args),
     ("budget: no CPU_MAX -- run starts at once, no ticket, no --install needed", t_budget_none),
     ("budget: a link, 1000 cores, a name not its pid -- no ticket", t_ticket_forged),
     ("budget: the collector charges each ticket its own tree, a nested one apart", t_measure_tree),

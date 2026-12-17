@@ -100,6 +100,10 @@ the ticket was granted before the measured minute began and the measure is under
 started with `--cores 0` counts what it really uses, and a run inside a run counts once, in its own ticket. A
 ticket counts only while its process runs with the start and the user it was written with: a run that died, or a
 pid reused, holds nothing, and the next `run` removes its file. Ctrl-C while waiting gives the place up (rc 130).
+A tickets' folder `run` cannot take a ticket in -- none (`ERROR 043`), not as `--install` makes it (`ERROR 048`),
+or one this user may not write -- is my-load's fault, not `COMMAND`'s: `run` becomes `COMMAND` at once, untracked,
+with one line on stderr, `my-load: WARNING: started untracked, outside the CPU budget -- ERROR 048: ...`; `budget`
+keeps refusing, so whatever reads it sees the fault.
 `my-load budget` prints the budget as one JSON line for tools -- `room` is the cores a `run` of priority 5 would
 get at once -- and `-V` as a table; the view's `now` block gets a `budget` line. Without `CPU_MAX` every `run` starts
 at once and takes no ticket, so it needs no `--install`.
