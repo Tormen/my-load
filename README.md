@@ -107,6 +107,29 @@ The config, `my-load.conf`:
 
 ## Learned
 
+### 2026-12-17 01:02  #FROM:,rollout/2026-12-17_005655_my-load_harness-measure-ada/ada.me.log@a62ad0bd06 (ada, 18 cores, as me, load 9.5 at its start)
+
+- A child of a process that called `setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)` runs at pri 4 too (sh 4,
+  its ps 4; plain 20 / 20).
+- 18 busy threads for 10 s beside a foreground spinner and a 1 ms sleeper (no harness, then each one):
+
+  | harness | burners' work | spinner (share of idle) | per-CPU busy % (cores 0-5, 6-11, 12-17) |
+  |---|---|---|---|
+  | none | 1.00 | 0.59 | 99-100 everywhere |
+  | `taskpolicy -b` | 0.18 | 1.08 | 65-69, 40-45, 79-83 |
+  | `taskpolicy -c background` | 0.15 | 1.05 | 24-27, 93-95, 79-82 |
+  | `taskpolicy -c utility` | 1.10 | 0.60 | 99-100 everywhere |
+
+  The sleeper woke 5.7-8.0 ms late (median) in every case, idle included (7.4): its timer was coarse, so it shows
+  nothing about responsiveness.
+- my-load 0.5's suite (35 tests), once each, with the host at load 18 after the burn: plain 2.2 s, `-b` 12.1 s
+  (5.56x), `-c background` 6.6 s (3.03x), `-c utility` 3.2 s (1.46x); every run 104 passed.
+
+What follows for my-load: background priority (`-b`, `-c background`) protects foreground work fully and costs a
+suite 3-5.6x on a busy host; the utility clamp costs 1.46x and protects nothing. Design 1's rule (the strongest
+harness at most 1.5x plain) would pick utility on time alone. Measured, it is no stronger than none, so `run`
+sets no harness (question #8).
+
 ### 2026-12-14 22:06  #FROM:,rollout/2026-12-14_211008_my-load_cpu-clusters-look-ada/ada.me.log@e962e8e2dd (ada, Mac17,14, Apple M5 Max, as me)
 
 - `sysctl hw.nperflevels` is 2: `perflevel0` "Super", 6 cores; `perflevel1` "Performance", 12; no third level. The
