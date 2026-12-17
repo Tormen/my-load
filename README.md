@@ -102,7 +102,7 @@ ticket counts only while its process runs with the start and the user it was wri
 pid reused, holds nothing, and the next `run` removes its file. Ctrl-C while waiting gives the place up (rc 130).
 `my-load budget` prints the budget as one JSON line for tools -- `room` is the cores a `run` of priority 5 would
 get at once -- and `-V` as a table; the view's `now` block gets a `budget` line. Without `CPU_MAX` every `run` starts
-at once, and is still listed.
+at once and takes no ticket, so it needs no `--install`.
 
 ## Setup
 

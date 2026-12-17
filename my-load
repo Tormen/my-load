@@ -1354,7 +1354,11 @@ def tickets(d: str, cores: int, prune: bool = False) -> list[Ticket]:
     """The live tickets in D. PRUNE (only under D's lock) removes a dead one's file, and a temp its
     writer left, where this user may: in the sticky folder another user's waits for its owner or root."""
     got: list[Ticket] = []
-    for name in sorted(os.listdir(d)):
+    try:
+        names = sorted(os.listdir(d))
+    except FileNotFoundError:       # never --install'ed: no ticket was ever put
+        return got
+    for name in names:
         t = ticket_read(d, name, cores)
         if t is not None and alive(t):
             got.append(t)
@@ -1533,6 +1537,10 @@ def cmd_run(c: Conf, words: list[str]) -> int:
     exe = shutil.which(argv[0])
     if exe is None:
         err("046", f"run: '{argv[0]}' is no command it can start (not found or not executable)")
+    if not c.cpu_max:       # no budget: no line to wait in, so no ticket and no tickets' folder needed
+        if OUT.vrb:
+            warn("started at once (no budget: CPU_MAX empty)")
+        become(exe, argv)
     d = run_dir(c)
     info = pid_info(os.getpid())
     assert info is not None and info != UNSEEN, "a process describes itself"
@@ -1571,8 +1579,12 @@ def cmd_run(c: Conf, words: list[str]) -> int:
         os.close(lock)
     if said or OUT.vrb:
         how = f"after {fmt_age(now_s() - mine.asked)}" if said else "at once"
-        warn(f"started {how} (" + (f"in use with it {b.used + cores:.1f} of {b.cap:.1f})" if b.cap > 0
-                                   else "no budget: CPU_MAX empty)"))
+        warn(f"started {how} (in use with it {b.used + cores:.1f} of {b.cap:.1f})")
+    become(exe, argv)
+
+
+def become(exe: str, argv: list[str]) -> NoReturn:
+    """Replaces this process with COMMAND: its pid stays the ticket's, its rc is COMMAND's."""
     PHASE[0] = f"starting {argv[0]}"
     try:
         os.execv(exe, argv)
@@ -1588,8 +1600,9 @@ def user_of(uid: int) -> str:
 
 
 def cmd_budget(c: Conf) -> int:
-    """The budget now: one JSON line for tools; -V a table for people. Read-only, any user."""
-    b = budget_now(c, run_dir(c))
+    """The budget now: one JSON line for tools; -V a table for people. Read-only, any user. It refuses
+    where run would: with CPU_MAX, a host never --install'ed is ERROR 043."""
+    b = budget_now(c, run_dir(c) if c.cpu_max else os.path.join(c.records, "run"))
     now = now_s()
     if not OUT.vrb:
         out(json.dumps({
@@ -3708,15 +3721,28 @@ def t_run_args(t: T) -> None:
     shutil.rmtree(os.path.join(t.records(), "run"))
     rc, _, e = t.run("run", "x", "--", "true", plant=BUDGET_PLANT)
     t.is_("no tickets' folder (never --install'ed): ERROR 043", (rc, e[:9]), (1, "ERROR 043"))
+    rc, _, e = t.run("budget", plant=BUDGET_PLANT)
+    t.is_("...and budget there with CPU_MAX: ERROR 043 too", (rc, e[:9]), (1, "ERROR 043"))
 
 
 def t_budget_none(t: T) -> None:
+    rc, o, e = finish(t.proc(["run", "--cores", "8", "suite", "--", "echo", "ran"], plant=BUDGET_PLANT), 5)
+    t.is_("ADVERSARIAL: no CPU_MAX on a host never --install'ed (horse: no tickets' folder) -- run starts at once, "
+          "no ERROR 043", (rc, o, e), (0, "ran\n", ""))
+    rc, o, e = t.run("budget", plant=BUDGET_PLANT)
+    d = jo(json.loads(o if rc == 0 else "{}"))
+    t.is_("ADVERSARIAL: ...and budget there answers, as run would: max null, nothing running, no ERROR 043",
+          (rc, e, d.get("max"), d.get("running") == []), (0, "", None, True))
     h = Held(t)
     try:
         h.ticket(18, now_s(), "big")
         h.ticket(12, now_s(), "bigger still")
         rc, o, e = finish(t.proc(["run", "--cores", "8", "suite", "--", "echo", "ran"], plant=BUDGET_PLANT), 5)
         t.is_("ADVERSARIAL: no CPU_MAX -- run starts at once beside 30 cores declared", (rc, o, e), (0, "ran\n", ""))
+        rd = os.path.join(t.records(), "run")
+        before = sorted(os.listdir(rd))     # the lock and the two held tickets
+        rc, o, e = finish(t.proc(["run", "--cores", "8", "suite", "--", "ls", rd], plant=BUDGET_PLANT), 5)
+        t.is_("...and puts no ticket: no line to wait in", (rc, sorted(o.split())), (0, before))
         d = budget_json(t)
         t.is_("budget: max null, room the host's cores, both running", (d["max"], d["room"], len(jl(d["running"]))),
               (None, 18, 2))
@@ -3840,7 +3866,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("budget: a dead owner's ticket and a reused pid's hold nothing and are removed", t_run_dead_ticket),
     ("budget: run becomes COMMAND -- its pid, its rc", t_run_exec),
     ("budget: run's words -- -V after -- is COMMAND's; ERROR 043-051", t_run_args),
-    ("budget: no CPU_MAX -- run starts at once", t_budget_none),
+    ("budget: no CPU_MAX -- run starts at once, no ticket, no --install needed", t_budget_none),
     ("budget: a link, 1000 cores, a name not its pid -- no ticket", t_ticket_forged),
     ("budget: the collector charges each ticket its own tree, a nested one apart", t_measure_tree),
     ("budget: -V's table, the view's budget line", t_budget_view),
