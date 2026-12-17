@@ -143,18 +143,18 @@ The config, `my-load.conf`:
 ## For a tool: the site's prefix
 
 A my-* tool's unattended work -- a launchd job, a daemon -- enters the CPU budget through site.conf's
-`LOAD_CONTAINER_PREFIX` (this site: `my-load run --cores 0`): the tool runs `<prefix> "<WHAT>" -- <COMMAND>`,
+`LOAD_CONTAINER_PREFIX` (this site: `/LINKS/bin/my-load run --cores 0`): the tool runs `<prefix> "<WHAT>" -- <COMMAND>`,
 WHAT naming the work (`my-docs send`). Unset, empty, or no site.conf: COMMAND runs bare, nothing said, and the tool
 needs no my-load. The tool looks the first word up on the PATH the job will run with -- launchd's own
 (`/usr/bin:/bin:/usr/sbin:/sbin`) unless the job sets one, never the installing shell's -- and writes the path found
-into the job; not found there: COMMAND runs bare, with one WARNING naming the key. The value is words split on
+into the job; an absolute first word is used as is (this site's, since launchd's PATH has no my-load); not found there: COMMAND runs bare, with one WARNING naming the key. The value is words split on
 blanks, no quoting. A tool's own config may set the same key: it wins (`""` takes that tool out; a heavier job asks
 room, `my-load run --cores 2`). What someone types at a terminal is never wrapped.
 
 ```
 $ my-docs --install          # site.conf sets the key
  >>> the intake job: would write local.my-docs_intake --
-     `/opt/my-docs/bin/my-load run --cores 0 'my-docs send' -- /opt/my-docs/bin/my-docs send` ...
+     `/LINKS/bin/my-load run --cores 0 'my-docs send' -- /opt/my-docs/bin/my-docs send` ...
 $ my-docs --install          # set, my-load not on the job's PATH
 my-docs: WARNING: LOAD_CONTAINER_PREFIX names my-load, not on the job's PATH -- the intake job runs outside the CPU budget
 ```
