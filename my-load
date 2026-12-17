@@ -41,8 +41,8 @@ from dataclasses import dataclass
 from typing import Final, Literal, NoReturn, Protocol, cast
 
 NAME: Final = "my-load"
-VERSION: Final = "0.5"
-SCRIPT_COMMIT = "5c71a24"
+VERSION: Final = "0.6"
+SCRIPT_COMMIT = "01d3af5"
 CONFIG_ENV: Final = "MY_LOAD_CONFIG"
 LABEL: Final = "my-load.collect"            # the collector's LaunchDaemon
 
