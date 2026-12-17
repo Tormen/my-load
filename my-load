@@ -1031,13 +1031,19 @@ def same_proc(p: Proc | None, old: Seen) -> bool:
 
 
 def rises(rows: list[Proc], prev: LoadState) -> dict[int, float]:
-    """Each process's CPU seconds since PREV -- its own and its ended children's; a pid PREV knew
-    under another start counts whole."""
+    """Each process's CPU seconds since PREV -- its own and its ended children's, each second once: a
+    child PREV saw that its parent reaped since is in the parent's figure whole, so the part PREV had
+    counted already is taken off it. A pid PREV knew under another start counts whole; none is below 0."""
+    by_pid = {p.pid: p for p in rows}
     got: dict[int, float] = {}
     for p in rows:
         old = prev.procs.get(p.pid)
         now = p.cpu + p.child_cpu
         got[p.pid] = max(0.0, now - old.cpu) if old is not None and same_proc(p, old) else now
+    for pid, old in prev.procs.items():
+        parent = prev.procs.get(old.ppid)
+        if not same_proc(by_pid.get(pid), old) and parent is not None and same_proc(by_pid.get(old.ppid), parent):
+            got[old.ppid] = max(0.0, got[old.ppid] - old.cpu)
     return got
 
 
@@ -1086,15 +1092,6 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         ucpu[p.user] += rise[p.pid]
         io[p.pid] = ((max(0, p.read - old.read), max(0, p.written - old.written))
                      if old is not None and same_proc(p, old) else (p.read, p.written))
-    for pid, old in prev.procs.items():
-        if same_proc(by_pid.get(pid), old):
-            continue
-        parent = prev.procs.get(old.ppid)
-        if parent is not None and same_proc(by_pid.get(old.ppid), parent):
-            # the parent reaped it: its rise holds the child's whole CPU, of which OLD.cpu was counted already
-            cpu[names[old.ppid].name] -= old.cpu
-    for k in cpu:
-        cpu[k] = max(0.0, cpu[k])
     d_busy, d_all = ticks[0] - prev.ticks[0], ticks[1] - prev.ticks[1]
     busy = span * cores * d_busy / d_all if d_all > 0 and d_busy >= 0 else 0.0
     charged = sum(cpu.values())
@@ -2500,6 +2497,8 @@ def t_child_once(t: T) -> None:
     t.is_("the child's rise while it lives: its own row", (getattr(what_in(b, "childprog"), "cpu", None)), 3.0)
     t.is_("ADVERSARIAL: a child seen once, then ended: its parent carries only what was not counted yet",
           (rc, getattr(what_in(c, "parentprog"), "cpu", None), what_in(c, "childprog")), (0, 1.0, None))
+    t.is_("ADVERSARIAL: ...and so does its user: the child's CPU counted once there too",
+          [(u.user, u.cpu) for u in c.users], [("me", 1.0)])
 
 
 def t_pid_reused(t: T) -> None:
