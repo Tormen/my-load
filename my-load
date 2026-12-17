@@ -1025,7 +1025,31 @@ def commonest(items: Iterable[str]) -> str:
     return got.most_common(1)[0][0] if got else ""
 
 
-def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> tuple[LoadRecord, LoadState]:
+def same_proc(p: Proc | None, old: Seen) -> bool:
+    """P is the process OLD was: it runs, and with the same start (ps's start is to the second)."""
+    return p is not None and abs(p.start - old.start) < 1.5
+
+
+def rises(rows: list[Proc], prev: LoadState) -> dict[int, float]:
+    """Each process's CPU seconds since PREV -- its own and its ended children's; a pid PREV knew
+    under another start counts whole."""
+    got: dict[int, float] = {}
+    for p in rows:
+        old = prev.procs.get(p.pid)
+        now = p.cpu + p.child_cpu
+        got[p.pid] = max(0.0, now - old.cpu) if old is not None and same_proc(p, old) else now
+    return got
+
+
+@dataclass(frozen=True)
+class Look:
+    """One look: its record, the state the next look starts from, and each process's CPU since the last."""
+    rec: LoadRecord
+    state: LoadState
+    rise: dict[int, float]                  # pid -> CPU s since the last look; {} for a first look
+
+
+def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
     """What happened since PREV, the last look's state (None: the first look, which records the
     machine's figures and no what)."""
     mounts = src.mounts()
@@ -1049,30 +1073,24 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> tuple[LoadRec
     span = t - prev.t if prev else 0.0
     if prev is None or span <= 0:
         listings, refused = finish()
-        return LoadRecord(t, 0.0, load, cores, 0.0, level, swap, tuple(sorted(listings.items())), tuple(refused),
-                          (), (), tuple(sorted(threads.items())), (), 0, (), ()), state
+        return Look(LoadRecord(t, 0.0, load, cores, 0.0, level, swap, tuple(sorted(listings.items())),
+                               tuple(refused), (), (), tuple(sorted(threads.items())), (), 0, (), ()), state, {})
     names, said = whats(rows, c)
-
-    def same(pid: int, old: Seen) -> bool:
-        p = by_pid.get(pid)
-        return p is not None and abs(p.start - old.start) < 1.5     # ps's start is to the second
-
+    rise = rises(rows, prev)
     cpu: defaultdict[str, float] = defaultdict(float)
     io: dict[int, tuple[int, int]] = {}
     ucpu: defaultdict[str, float] = defaultdict(float)
     for p in rows:
         old = prev.procs.get(p.pid)
-        known = old is not None and same(p.pid, old)
-        rise = max(0.0, p.cpu + p.child_cpu - old.cpu) if old is not None and known else p.cpu + p.child_cpu
-        cpu[names[p.pid].name] += rise
-        ucpu[p.user] += rise
-        io[p.pid] = ((max(0, p.read - old.read), max(0, p.written - old.written)) if old is not None and known
-                     else (p.read, p.written))
+        cpu[names[p.pid].name] += rise[p.pid]
+        ucpu[p.user] += rise[p.pid]
+        io[p.pid] = ((max(0, p.read - old.read), max(0, p.written - old.written))
+                     if old is not None and same_proc(p, old) else (p.read, p.written))
     for pid, old in prev.procs.items():
-        if same(pid, old):
+        if same_proc(by_pid.get(pid), old):
             continue
         parent = prev.procs.get(old.ppid)
-        if parent is not None and same(old.ppid, parent):
+        if parent is not None and same_proc(by_pid.get(old.ppid), parent):
             # the parent reaped it: its rise holds the child's whole CPU, of which OLD.cpu was counted already
             cpu[names[old.ppid].name] -= old.cpu
     for k in cpu:
@@ -1150,7 +1168,7 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> tuple[LoadRec
         tuple(sorted((UserRow(u, len(ps_), round(ucpu[u], 3), sum(p.state[:1] in ("R", "U") for p in ps_))
                       for u, ps_ in users.items()), key=lambda x: -x.procs)),
         said)
-    return rec, state
+    return Look(rec, state, rise)
 
 
 def needs_root(cmd: str) -> None:
@@ -1179,10 +1197,11 @@ def cmd_collect(c: Conf) -> int:
     try:
         PHASE[0] = "looking"
         state_path = os.path.join(c.records, "last.json")
-        rec, state = load_look(source(), c, state_read(state_path))
+        look = load_look(source(), c, state_read(state_path))
+        rec = look.rec
         PHASE[0] = "storing the record"
         load_store(c.records, rec, c.keep)
-        state_write(state_path, state)
+        state_write(state_path, look.state)
     finally:
         os.rmdir(lock)
     for path in rec.refused:
