@@ -86,8 +86,9 @@ and weighs more).
 `my-load run` starts may use at once. `my-load run [--cores N] [--priority P] <WHAT> -- <COMMAND>` takes a ticket
 in `<records>/run` and waits in line -- the higher priority first (0-99, default 5: my-ai's levels), then the
 oldest; a request that fits beside what runs still waits behind an older one that does not -- until what runs plus
-its `N` cores (default 1) fit; then it becomes `COMMAND` (same pid, `COMMAND`'s exit status). While it waits it
-says so on stderr, once:
+its `N` cores (default 1) fit, or until no run that asked cores is left; then it becomes `COMMAND` (same pid,
+`COMMAND`'s exit status). `--cores 0` asks no room: that run starts at once, and only its measure counts. While a
+run waits it says so on stderr, once:
 
 ```
 my-load: waiting for 8 cores (in use 9.4 of 12.1, CPU_MAX 67% of 18), first in line, since 18:39:02
@@ -97,7 +98,9 @@ my-load: started after 2m14s (in use with it 9.6 of 12.1)
 What runs counts as its `--cores`, or as the collector measured it: each minute the collector charges every process
 to its nearest ticket ancestor and writes each ticket's cores to `<records>/measured.json`; that figure counts once
 the ticket was granted before the measured minute began and the measure is under two `EVERY` old. So a session
-started with `--cores 0` counts what it really uses, and a run inside a run counts once, in its own ticket. A
+started with `--cores 0` counts what it really uses, and a run inside a run counts once, in its own ticket. Nobody
+waits on 0-core runs alone, though: they promise no end, so beside them a request for the whole budget would never
+start. A
 ticket counts only while its process runs with the start and the user it was written with: a run that died, or a
 pid reused, holds nothing, and the next `run` removes its file. Ctrl-C while waiting gives the place up (rc 130).
 A tickets' folder `run` cannot take a ticket in -- none (`ERROR 043`), not as `--install` makes it (`ERROR 048`),

@@ -1455,20 +1455,25 @@ def budget_of(live: list[Ticket], m: Measured | None, cpu_max: float, cores: int
 
 
 def admit(mine: Ticket, b: Budget) -> bool:
-    """MINE starts now: there is no budget, or MINE is first in line (priority, then age; a ticket that
-    could never fit holds no one up) and what runs plus MINE's cores fit CPU_MAX x cores."""
-    if b.cap <= 0:
+    """MINE starts now: there is no budget; or MINE asks no cores (it takes no room, it is only measured);
+    or MINE is first in line (priority, then age; a ticket that could never fit holds no one up) and what
+    runs plus MINE's cores fit CPU_MAX x cores -- or no run that asked cores runs: what 0-core runs use
+    counts, but they promise no end, so waiting on them alone could last forever (ada 2026-12-17 19:04:
+    a 12-core suite waited 30 min beside sessions measured at 0.6 of 12.1)."""
+    if b.cap <= 0 or mine.cores == 0:
         return True
-    line = sorted([t for t in b.waiting if t.name != mine.name and t.cores <= b.cap + 1e-9] + [mine], key=Ticket.key)
-    return line[0].name == mine.name and b.used + mine.cores <= b.cap + 1e-9
+    line = sorted([t for t in b.waiting if t.name != mine.name and 0 < t.cores <= b.cap + 1e-9] + [mine],
+                  key=Ticket.key)
+    return line[0].name == mine.name and (b.used + mine.cores <= b.cap + 1e-9
+                                          or all(r.ticket.cores == 0 for r in b.running))
 
 
 def room(b: Budget, now: float) -> int:
     """The cores a run of priority 5 asking now would get at once: admit's answer, never a second rule."""
     if b.cap <= 0:
         return b.cores
-    n = max(0, math.floor(b.cap - b.used + 1e-9))
-    return n if admit(Ticket("~room", 0, 0.0, 0, "", n, 5, now, None), b) else 0
+    return next((n for n in range(math.floor(b.cap + 1e-9), 0, -1)
+                 if admit(Ticket("~room", 0, 0.0, 0, "", n, 5, now, None), b)), 0)
 
 
 # The bits of a folder's mode my-load needs: the owner's, the group's and the sticky bit. The others' bits
@@ -3694,15 +3699,16 @@ def t_run_measured_counts(t: T) -> None:
     h = Held(t)
     try:
         s = h.ticket(0, now_s() - 300, "session py/my-load")
+        h.ticket(1, now_s() - 300, "suite py/my-tm")
         now = now_s()
         measured_write(os.path.join(t.records(), "measured.json"), Measured(now - 10, 60.0, {s.name: 9.0}))
         p = t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT)
         line = err_line(p)
-        t.has("ADVERSARIAL: a --cores 0 session measured at 9 cores counts 9 -- 4 more wait (declared: 0 + 4 fits)",
-              line, "waiting for 4 cores (in use 9.0 of 12.1")
+        t.has("ADVERSARIAL: a --cores 0 session measured at 9 cores counts 9 -- beside a 1-core suite, 4 more wait "
+              "(declared: 0 + 1 + 4 fits)", line, "waiting for 4 cores (in use 10.0 of 12.1")
         d = budget_json(t)
-        t.is_("budget: the session counted as measured", [(jo(x)["counted"], jo(x)["how"]) for x in jl(d["running"])],
-              [(9.0, "measured")])
+        t.is_("budget: the session counted as measured, the suite as declared",
+              [(jo(x)["counted"], jo(x)["how"]) for x in jl(d["running"])], [(9.0, "measured"), (1.0, "declared")])
         p.send_signal(signal.SIGINT)
         rc, _, e = finish(p)
         t.is_("Ctrl-C while waiting: rc 130, the place in line given up, its ticket gone",
@@ -3717,6 +3723,7 @@ def t_run_stale_measure(t: T) -> None:
     h = Held(t)
     try:
         s = h.ticket(0, now_s() - 600, "session py/my-load")
+        h.ticket(1, now_s() - 600, "suite py/my-tm")    # a run that asked cores: the measure decides
         mpath = os.path.join(t.records(), "measured.json")
         measured_write(mpath, Measured(now_s() - 200, 60.0, {s.name: 9.0}))
         rc, _, e = finish(t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT))
@@ -3727,6 +3734,31 @@ def t_run_stale_measure(t: T) -> None:
         rc, _, e = finish(t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT))
         t.is_("ADVERSARIAL: a ticket granted inside the measure's span counts its --cores, not the part measured",
               (rc, e), (0, ""))
+    finally:
+        h.end()
+
+
+def t_run_sessions_idle(t: T) -> None:
+    """The real case, ada 2026-12-17 19:04 (`my-load budget -V`): 0.6 of 12.1 cores in use, all of it 0-core
+    sessions' measure; first in line a 12-core suite, waiting 30 min on an idle machine, five 0-core sessions
+    behind it."""
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    try:
+        s1 = h.ticket(0, now_s() - 300, "session me")
+        s2 = h.ticket(0, now_s() - 300, "session py/my-ai")
+        measured_write(os.path.join(t.records(), "measured.json"), Measured(now_s() - 10, 60.0, {s1.name: 0.5, s2.name: 0.1}))
+        head = h.ticket(12, None, "suite sh/my-dl-helper", asked=now_s() - 1800)
+        rc, _, e = finish(t.proc(["run", "--cores", "0", "session sh/my-lc", "--", "true"], plant=BUDGET_PLANT), 5)
+        t.is_("ADVERSARIAL: a 0-core session behind a waiting 12-core suite starts at once -- it takes no room",
+              (rc, e), (0, ""))
+        h.end(head)
+        d = budget_json(t)
+        t.is_("budget: 0.6 measured, 11.46 free -- yet room 12: no run that asked cores runs",
+              (d["used"], d["free"], d["room"]), (0.6, 11.46, 12))
+        rc, _, e = finish(t.proc(["run", "--cores", "12", "suite sh/my-dl-helper", "--", "true"], plant=BUDGET_PLANT), 5)
+        t.is_("ADVERSARIAL: 12 cores beside sessions measured at 0.6 (0.6 + 12 > 12.06) start at once: only "
+              "0-core runs, which promise no end, run", (rc, e), (0, ""))
     finally:
         h.end()
 
@@ -3943,6 +3975,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("budget: run's line -- priority first, then the oldest; a small request does not jump it", t_run_order),
     ("budget: a session measured at 9 cores counts 9; Ctrl-C gives the place up", t_run_measured_counts),
     ("budget: a stale measure, and one younger than the grant, count --cores", t_run_stale_measure),
+    ("budget: 0-core runs start at once; beside them alone a whole-budget ask starts", t_run_sessions_idle),
     ("budget: a dead owner's ticket and a reused pid's hold nothing and are removed", t_run_dead_ticket),
     ("budget: run becomes COMMAND -- its pid, its rc", t_run_exec),
     ("budget: run's words -- -V after -- is COMMAND's; ERROR 044-051; a broken tickets' folder runs COMMAND untracked",
