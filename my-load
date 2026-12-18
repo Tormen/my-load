@@ -152,6 +152,10 @@ NAMER_TO="10s"
 ## the share of this host's cores all my-* work may take together: `my-load run` waits until
 ## it has room, `my-load budget` shows it ("67%"); empty: no budget, run starts at once
 CPU_MAX=""
+
+## the swap in use over which memory is full: a run that asks cores then waits while another
+## such run runs, whatever CPU_MAX leaves free ("8G"); empty: memory is not counted
+SWAP_MAX="8G"
 """
 
 ASSIGN: Final = re.compile(r'^[ \t]*([A-Za-z_][A-Za-z0-9_]*)="([^"$`]*)"[ \t]*$', re.M)
@@ -218,7 +222,8 @@ class Conf:
     namer_user: str                 # NAMER_USER, else the site's MY_USER
     namer_to: float
     cpu_max: float                  # CPU_MAX as a share of 1; 0.0: no budget
-    records: str                    # DATA_BASE_DIR/my-load
+    swap_max: float                 # SWAP_MAX in GB; 0.0: memory not counted
+    records: str                   # DATA_BASE_DIR/my-load
     logs: str                       # LOG_BASE_DIR/my-load
     host: str
     local: str                      # the file `namer add` writes: $MY_LOAD_CONFIG, else the LOCAL file
@@ -261,6 +266,16 @@ def share(v: str, key: str) -> float:
     return int(m.group(1)) / 100
 
 
+def gigabytes(v: str, key: str) -> float:
+    """KEY's "NG" in GB, 1G or more; empty: 0.0, not counted."""
+    if not v.strip():
+        return 0.0
+    m = re.fullmatch(r"(\d{1,4})G", v.strip())
+    if not m or int(m.group(1)) == 0:
+        err("052", f'{key} "{v}" is no size -- whole gigabytes from 1G, e.g. "8G"; empty: memory not counted')
+    return float(m.group(1))
+
+
 def dur_word(s: float) -> str:
     n = int(s)
     for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
@@ -296,7 +311,7 @@ def read_conf() -> Conf:
     env = os.environ.get(CONFIG_ENV, "")
     return Conf(every=every, keep=keep // 86400, volumes=lines_of(kv["VOLUMES"]), namers=lines_of(kv["NAMERS"]),
                 namer_user=kv["NAMER_USER"].strip() or site.user, namer_to=float(duration(kv["NAMER_TO"], "NAMER_TO")),
-                cpu_max=share(kv["CPU_MAX"], "CPU_MAX"),
+                cpu_max=share(kv["CPU_MAX"], "CPU_MAX"), swap_max=gigabytes(kv["SWAP_MAX"], "SWAP_MAX"),
                 records=f"{site.data}/{NAME}", logs=f"{site.logs}/{NAME}",
                 host=site.host or socket.gethostname().split(".")[0],
                 local=env or (f"{site.local}/{NAME}.conf" if site.local else ""), files=tuple(files))
@@ -1382,10 +1397,12 @@ def flocked(fd: int) -> Generator[None]:
 
 @dataclass(frozen=True)
 class Measured:
-    """The collector's last measure of the tickets: each one's tree over its look, in cores."""
+    """The collector's last measure of the tickets: each one's tree over its look, in cores; and the swap
+    in use at that look."""
     t: float
     span: float
     cores: dict[str, float]                 # ticket name -> cores
+    swap: float                             # GB used
 
 
 def measured(look: Look, live: list[Ticket]) -> Measured:
@@ -1401,11 +1418,12 @@ def measured(look: Look, live: list[Ticket]) -> Measured:
             q = procs[q].ppid
         if q in by_pid:
             got[by_pid[q].name] += cpu
-    return Measured(look.state.t, look.rec.span, {k: round(v / look.rec.span, 3) for k, v in got.items()})
+    return Measured(look.state.t, look.rec.span, {k: round(v / look.rec.span, 3) for k, v in got.items()},
+                    look.rec.swap)
 
 
 def measured_write(path: str, m: Measured) -> None:
-    json_replace(path, {"t": m.t, "span": m.span, "cores": m.cores})
+    json_replace(path, {"t": m.t, "span": m.span, "cores": m.cores, "swap": m.swap})
 
 
 def measured_read(path: str) -> Measured | None:
@@ -1413,7 +1431,7 @@ def measured_read(path: str) -> Measured | None:
     try:
         with open(path) as fh:
             d = jo(json.load(fh))
-        return Measured(jf(d["t"]), jf(d["span"]), {k: jf(v) for k, v in jo(d["cores"]).items()})
+        return Measured(jf(d["t"]), jf(d["span"]), {k: jf(v) for k, v in jo(d["cores"]).items()}, jf(d["swap"]))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -1436,35 +1454,46 @@ class Budget:
     running: tuple[Running, ...]
     waiting: tuple[Ticket, ...]             # in line order
     measured: float | None                  # the measure's time
+    swap: float | None                      # GB used at the measure; None: no measure under two EVERY old
+    swap_max: float                         # SWAP_MAX in GB; 0.0: memory not counted
 
     @property
     def used(self) -> float:
         return sum(r.counted for r in self.running)
 
+    @property
+    def mem_full(self) -> bool:
+        return self.swap_max > 0 and self.swap is not None and self.swap > self.swap_max
 
-def budget_of(live: list[Ticket], m: Measured | None, cpu_max: float, cores: int, now: float, every: int) -> Budget:
+
+def budget_of(live: list[Ticket], m: Measured | None, cpu_max: float, swap_max: float, cores: int, now: float,
+              every: int) -> Budget:
     """A running ticket counts as M's figure when M measured it its whole span (granted before the
-    span began) and M is under two EVERY old; else as its --cores."""
+    span began) and M is under two EVERY old; else as its --cores. M's swap counts while M is under two
+    EVERY old; an older M says nothing of memory."""
+    fresh = m is not None and now - m.t < 2 * every
     def counted(t: Ticket) -> Running:
-        if (m is not None and t.name in m.cores and t.granted is not None and t.granted <= m.t - m.span
-                and now - m.t < 2 * every):
+        if fresh and m is not None and t.name in m.cores and t.granted is not None and t.granted <= m.t - m.span:
             return Running(t, m.cores[t.name], "measured")
         return Running(t, float(t.cores), "declared")
     return Budget(cores, cpu_max * cores, tuple(counted(t) for t in live if t.granted is not None),
-                  tuple(sorted((t for t in live if t.granted is None), key=Ticket.key)), m.t if m else None)
+                  tuple(sorted((t for t in live if t.granted is None), key=Ticket.key)), m.t if m else None,
+                  m.swap if fresh and m is not None else None, swap_max)
 
 
 def admit(mine: Ticket, b: Budget) -> bool:
     """MINE starts now: there is no budget; or MINE asks no cores (it takes no room, it is only measured);
     or MINE is first in line (priority, then age; a ticket that could never fit holds no one up) and what
-    runs plus MINE's cores fit CPU_MAX x cores -- or no run that asked cores runs: what 0-core runs use
-    counts, but they promise no end, so waiting on them alone could last forever (ada 2026-12-17 19:04:
-    a 12-core suite waited 30 min beside sessions measured at 0.6 of 12.1)."""
+    runs plus MINE's cores fit CPU_MAX x cores while memory is not full (swap over SWAP_MAX) -- or no run
+    that asked cores runs: what 0-core runs use counts, but they promise no end, so waiting on them alone
+    could last forever (ada 2026-12-17 19:04: a 12-core suite waited 30 min beside sessions measured at 0.6
+    of 12.1); and swap, once used, can stay high for hours, so full memory leaves one run that asks cores
+    at a time, never none."""
     if b.cap <= 0 or mine.cores == 0:
         return True
     line = sorted([t for t in b.waiting if t.name != mine.name and 0 < t.cores <= b.cap + 1e-9] + [mine],
                   key=Ticket.key)
-    return line[0].name == mine.name and (b.used + mine.cores <= b.cap + 1e-9
+    return line[0].name == mine.name and ((not b.mem_full and b.used + mine.cores <= b.cap + 1e-9)
                                           or all(r.ticket.cores == 0 for r in b.running))
 
 
@@ -1500,12 +1529,17 @@ def run_dir(c: Conf) -> str:
 def budget_now(c: Conf, d: str, prune: bool = False) -> Budget:
     m = measured_read(os.path.join(c.records, "measured.json"))
     cores = host_cores()
-    return budget_of(tickets(d, cores, prune), m, c.cpu_max, cores, now_s(), c.every)
+    return budget_of(tickets(d, cores, prune), m, c.cpu_max, c.swap_max, cores, now_s(), c.every)
 
 
 def of_cap(c: Conf, b: Budget) -> str:
-    """The raw values the cap comes from, said beside it: 'CPU_MAX 67% of 18'."""
-    return f"CPU_MAX {pct(c.cpu_max)} of {b.cores}"
+    """The raw values the cap comes from, said beside it: 'CPU_MAX 67% of 18', and of_swap."""
+    return f"CPU_MAX {pct(c.cpu_max)} of {b.cores}{of_swap(b)}"
+
+
+def of_swap(b: Budget) -> str:
+    """While memory is full, the swap that makes it so: ', swap 9.1 GB over SWAP_MAX 8G'; else empty."""
+    return f", swap {b.swap:.1f} GB over SWAP_MAX {b.swap_max:g}G" if b.mem_full and b.swap is not None else ""
 
 
 def run_words(words: list[str]) -> tuple[int, int, str, list[str]]:
@@ -1644,6 +1678,7 @@ def cmd_budget(c: Conf) -> int:
             "t": round(now), "host": c.host, "cores": b.cores, "max": round(b.cap, 2) if b.cap > 0 else None,
             "used": round(b.used, 2), "free": round(b.cap - b.used, 2) if b.cap > 0 else None, "room": room(b, now),
             "measured": round(b.measured) if b.measured else None,
+            "swap": round(b.swap, 2) if b.swap is not None else None, "swap_max": b.swap_max or None,
             "running": [{"pid": r.ticket.pid, "user": user_of(r.ticket.uid), "what": r.ticket.what,
                          "cores": r.ticket.cores, "counted": round(r.counted, 2), "how": r.how,
                          "granted": round(r.ticket.granted or 0)} for r in b.running],
@@ -1653,7 +1688,7 @@ def cmd_budget(c: Conf) -> int:
         return 0
     n = f"{len(b.running)} running, {len(b.waiting)} waiting"
     out(f" >>> CPU budget on {c.host}, {hm(now)}: {b.used:.1f} of {b.cap:.1f} cores in use ({of_cap(c, b)}), "
-        f"{b.cap - b.used:.1f} free; {n}" if b.cap > 0 else f" >>> CPU budget on {c.host}: none (CPU_MAX empty) -- {n}")
+        f"{b.cap - b.used:.1f} free, room {room(b, now)}; {n}" if b.cap > 0 else f" >>> CPU budget on {c.host}: none (CPU_MAX empty) -- {n}")
     row = "{:<8} {:<6} {:<5} {:>5}  {:<13} {:>5}  {}"
     for i, r in enumerate(b.running):
         if i == 0:
@@ -1675,7 +1710,7 @@ def budget_line(c: Conf) -> str:
     b = budget_now(c, d)
     if b.cap <= 0:
         return f"budget  none (CPU_MAX empty), {len(b.running)} running" if b.running else ""
-    return (f"budget  {b.used:.1f} of {b.cap:.1f} cores (CPU_MAX {pct(c.cpu_max)}), "
+    return (f"budget  {b.used:.1f} of {b.cap:.1f} cores (CPU_MAX {pct(c.cpu_max)}{of_swap(b)}), "
             f"{len(b.running)} running, {len(b.waiting)} waiting")
 
 
@@ -3701,7 +3736,7 @@ def t_run_measured_counts(t: T) -> None:
         s = h.ticket(0, now_s() - 300, "session py/my-load")
         h.ticket(1, now_s() - 300, "suite py/my-tm")
         now = now_s()
-        measured_write(os.path.join(t.records(), "measured.json"), Measured(now - 10, 60.0, {s.name: 9.0}))
+        measured_write(os.path.join(t.records(), "measured.json"), Measured(now - 10, 60.0, {s.name: 9.0}, 1.0))
         p = t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT)
         line = err_line(p)
         t.has("ADVERSARIAL: a --cores 0 session measured at 9 cores counts 9 -- beside a 1-core suite, 4 more wait "
@@ -3725,12 +3760,12 @@ def t_run_stale_measure(t: T) -> None:
         s = h.ticket(0, now_s() - 600, "session py/my-load")
         h.ticket(1, now_s() - 600, "suite py/my-tm")    # a run that asked cores: the measure decides
         mpath = os.path.join(t.records(), "measured.json")
-        measured_write(mpath, Measured(now_s() - 200, 60.0, {s.name: 9.0}))
+        measured_write(mpath, Measured(now_s() - 200, 60.0, {s.name: 9.0}, 1.0))
         rc, _, e = finish(t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT))
         t.is_("ADVERSARIAL: a measure 200 s old (over 2 EVERY) is no measure: the session counts its 0 cores, "
               "4 start at once", (rc, e), (0, ""))
         late = h.ticket(0, now_s() - 5, "session granted in the span")
-        measured_write(mpath, Measured(now_s() - 2, 60.0, {s.name: 1.0, late.name: 9.0}))
+        measured_write(mpath, Measured(now_s() - 2, 60.0, {s.name: 1.0, late.name: 9.0}, 1.0))
         rc, _, e = finish(t.proc(["run", "--cores", "4", "suite", "--", "true"], plant=BUDGET_PLANT))
         t.is_("ADVERSARIAL: a ticket granted inside the measure's span counts its --cores, not the part measured",
               (rc, e), (0, ""))
@@ -3747,7 +3782,7 @@ def t_run_sessions_idle(t: T) -> None:
     try:
         s1 = h.ticket(0, now_s() - 300, "session me")
         s2 = h.ticket(0, now_s() - 300, "session py/my-ai")
-        measured_write(os.path.join(t.records(), "measured.json"), Measured(now_s() - 10, 60.0, {s1.name: 0.5, s2.name: 0.1}))
+        measured_write(os.path.join(t.records(), "measured.json"), Measured(now_s() - 10, 60.0, {s1.name: 0.5, s2.name: 0.1}, 1.0))
         head = h.ticket(12, None, "suite sh/my-dl-helper", asked=now_s() - 1800)
         rc, _, e = finish(t.proc(["run", "--cores", "0", "session sh/my-lc", "--", "true"], plant=BUDGET_PLANT), 5)
         t.is_("ADVERSARIAL: a 0-core session behind a waiting 12-core suite starts at once -- it takes no room",
@@ -3761,6 +3796,59 @@ def t_run_sessions_idle(t: T) -> None:
               "0-core runs, which promise no end, run", (rc, e), (0, ""))
     finally:
         h.end()
+
+
+def t_budget_swap(t: T) -> None:
+    """The real case, ada 2026-12-18 03:17:59: py/my-ai/af waited 19m31s at `my-rollout gate py/my-ai`;
+    my-rollout admits a second test turn on budget's room alone, so memory must be in it."""
+    t.conf(BUDGET_CONF)
+    h = Held(t)
+    mpath = os.path.join(t.records(), "measured.json")
+    try:
+        h.ticket(4, now_s() - 300, "suite py/my-ai")
+        measured_write(mpath, Measured(now_s() - 10, 60.0, {}, 9.1))
+        d = budget_json(t)
+        t.is_("ADVERSARIAL: swap 9.1 GB over SWAP_MAX 8G beside a 4-core suite -- room 0, though 8.06 cores are "
+              "free; swap and swap_max beside it", (d["free"], d["room"], d["swap"], d["swap_max"]), (8.06, 0, 9.1, 8.0))
+        rc, o, _ = t.run("-V", "budget", plant=BUDGET_PLANT)
+        t.has("budget -V: room 0, and why", o.splitlines()[0] if rc == 0 else "",
+              "4.0 of 12.1 cores in use (CPU_MAX 67% of 18, swap 9.1 GB over SWAP_MAX 8G), 8.1 free, room 0;")
+        p = t.proc(["run", "--cores", "4", "suite py/my-rollout", "--", "echo", "started"], plant=BUDGET_PLANT)
+        t.has("ADVERSARIAL: a second 4-core suite waits (4 + 4 fits the CPU), naming the swap", err_line(p),
+              "my-load: waiting for 4 cores (in use 4.0 of 12.1, CPU_MAX 67% of 18, swap 9.1 GB over SWAP_MAX 8G), "
+              "first in line, since ")
+        measured_write(mpath, Measured(now_s() - 5, 60.0, {}, 3.0))
+        rc, o, _ = finish(p)
+        t.is_("...swap back under, 3.0 GB: it starts", (rc, o), (0, "started\n"))
+        d = budget_json(t)
+        t.is_("...and room is the CPU's again: 12.06 - 4", (d["room"], d["swap"]), (8, 3.0))
+        measured_write(mpath, Measured(now_s() - 200, 60.0, {}, 9.1))
+        d = budget_json(t)
+        t.is_("ADVERSARIAL: a measure 200 s old (over 2 EVERY) says nothing of memory: room 8, swap null",
+              (d["room"], d["swap"]), (8, None))
+        t.conf(BUDGET_CONF + 'SWAP_MAX=""\n')
+        measured_write(mpath, Measured(now_s() - 10, 60.0, {}, 9.1))
+        d = budget_json(t)
+        t.is_("SWAP_MAX empty: memory not counted -- room 8, swap_max null", (d["room"], d["swap_max"]), (8, None))
+        t.conf(BUDGET_CONF)
+        h.end()
+        d = budget_json(t)
+        t.is_("ADVERSARIAL: memory full, no run that asked cores runs -- room 12: one run at a time, never none",
+              (d["room"], d["swap"]), (12, 9.1))
+        rc, _, e = finish(t.proc(["run", "--cores", "12", "suite py/my-ai", "--", "true"], plant=BUDGET_PLANT), 5)
+        t.is_("...and the 12-core suite starts at once", (rc, e), (0, ""))
+    finally:
+        h.end()
+
+
+def t_conf_swap_max(t: T) -> None:
+    t.is_("SWAP_MAX: \"8G\" is 8 GB, empty not counted", (gigabytes("8G", "SWAP_MAX"), gigabytes("", "SWAP_MAX")),
+          (8.0, 0.0))
+    for v in ("8", "0G", "8GB", "1.5G", "8g"):
+        t.conf(f'SWAP_MAX="{v}"\n')
+        rc, _, e = t.run("last")
+        t.is_(f"ADVERSARIAL: SWAP_MAX \"{v}\" is refused at the boundary: ERROR 052, rc 1",
+              (rc, e.split(":")[0]), (1, "ERROR 052"))
 
 
 def t_run_dead_ticket(t: T) -> None:
@@ -3898,10 +3986,11 @@ def t_measure_tree(t: T) -> None:
                     ps_row(stranger.pid, 1, "stranger", cpu=300.0 * k, start=stranger.start)]
             return rows + ([ps_row(99999, suite.pid, "python3 test", cpu=120.0 * k, start=1000.0)] if child else [])
         t.collect("a", 1000.0, look(0, True), cores=18)
-        t.collect("b", 1060.0, look(1, True), cores=18)
+        t.collect("b", 1060.0, look(1, True), cores=18, memory=[2, 9.1])
         m = measured_read(os.path.join(t.records(), "measured.json"))
         t.is_("ADVERSARIAL: each ticket its own tree -- the session its own 0.1, the suite inside it its 1 + its "
               "child's 2, the stranger in neither", m.cores if m else None, {sess.name: 0.1, suite.name: 3.0})
+        t.is_("...and the swap of that look, which budget counts", m.swap if m else None, 9.1)
         t.collect("c", 1120.0, look(2, False), cores=18)
         m = measured_read(os.path.join(t.records(), "measured.json"))
         t.is_("ADVERSARIAL: the child reaped -- the suite counts its own minute, the child's CPU not again",
@@ -3919,7 +4008,7 @@ def t_budget_view(t: T) -> None:
         rc, o, _ = t.run("-V", "budget", plant=BUDGET_PLANT)
         lines = o.splitlines()
         t.has("budget -V: the header, the raw values beside the free", lines[0],
-              "8.0 of 12.1 cores in use (CPU_MAX 67% of 18), 4.1 free; 1 running, 1 waiting")
+              "8.0 of 12.1 cores in use (CPU_MAX 67% of 18), 4.1 free, room 0; 1 running, 1 waiting")
         t.is_("...a row each, under its own header",
               (rc, lines[1].split()[:3], lines[2].split()[:4], lines[3].split()[:3], lines[4].split()[:4]),
               (0, ["running", "pid", "user"], [str(a.pid), this_user(), "8", "8.0"], ["waiting", "pid", "user"],
@@ -3939,6 +4028,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("--help, --version, a bad option, a stray word, --install not as root", t_face),
     ("config: --create-config, an unknown key, a bad line, GLOBAL then LOCAL, a value over lines", t_config),
     ("config: CPU_MAX \"67%\" a share; \"2/3\", \"0%\", \"101%\" refused (ERROR 042)", t_conf_cpu_max),
+    ("config: SWAP_MAX \"8G\" in GB; \"8\", \"0G\", \"8GB\", \"1.5G\" refused (ERROR 052)", t_conf_swap_max),
     ("site.conf: a link to nothing is an error, not the neutral values", t_site_dangling),
     ("records: a line cut mid-write is skipped and named", t_cut_line),
     ("records: a .gz and a plain file of one span read as one", t_gz_plain),
@@ -3976,6 +4066,8 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("budget: a session measured at 9 cores counts 9; Ctrl-C gives the place up", t_run_measured_counts),
     ("budget: a stale measure, and one younger than the grant, count --cores", t_run_stale_measure),
     ("budget: 0-core runs start at once; beside them alone a whole-budget ask starts", t_run_sessions_idle),
+    ("budget: swap over SWAP_MAX -- room 0 beside a suite, by CPU again once under; a stale measure, SWAP_MAX empty",
+     t_budget_swap),
     ("budget: a dead owner's ticket and a reused pid's hold nothing and are removed", t_run_dead_ticket),
     ("budget: run becomes COMMAND -- its pid, its rc", t_run_exec),
     ("budget: run's words -- -V after -- is COMMAND's; ERROR 044-051; a broken tickets' folder runs COMMAND untracked",

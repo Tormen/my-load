@@ -100,7 +100,12 @@ to its nearest ticket ancestor and writes each ticket's cores to `<records>/meas
 the ticket was granted before the measured minute began and the measure is under two `EVERY` old. So a session
 started with `--cores 0` counts what it really uses, and a run inside a run counts once, in its own ticket. Nobody
 waits on 0-core runs alone, though: they promise no end, so beside them a request for the whole budget would never
-start. Their measured use can then push the total past `CPU_MAX`, into the cores it leaves free. A
+start. Their measured use can then push the total past `CPU_MAX`, into the cores it leaves free.
+**Memory counts too:** while the swap in use is over `SWAP_MAX` (`8G`), memory is full and no cores fit -- a run
+that asks cores then waits while another such run runs, so a full memory leaves one at a time, never none (swap,
+once used, can stay high for hours). The swap is the collector's, written with each measure into
+`measured.json`; a measure two `EVERY` old says nothing of memory. The waiting line then names it:
+`my-load: waiting for 4 cores (in use 4.0 of 12.1, CPU_MAX 67% of 18, swap 9.1 GB over SWAP_MAX 8G), ...`. A
 ticket counts only while its process runs with the start and the user it was written with: a run that died, or a
 pid reused, holds nothing, and the next `run` removes its file. Ctrl-C while waiting gives the place up (rc 130).
 A tickets' folder `run` cannot take a ticket in -- none (`ERROR 043`), not as `--install` makes it (`ERROR 048`),
@@ -108,7 +113,9 @@ or one this user may not write -- is my-load's fault, not `COMMAND`'s: `run` bec
 with one line on stderr, `my-load: WARNING: started untracked, outside the CPU budget -- ERROR 048: ...`; `budget`
 keeps refusing, so whatever reads it sees the fault.
 `my-load budget` prints the budget as one JSON line for tools -- `room` is the cores a `run` of priority 5 would
-get at once -- and `-V` as a table; the view's `now` block gets a `budget` line. Without `CPU_MAX` every `run` starts
+get at once, `swap` the collector's last (`null`: no measure under two `EVERY` old) and `swap_max` `SWAP_MAX` in GB
+(`null`: memory not counted) -- and `-V` as a table under a header that says `room` and, while memory is full,
+why; the view's `now` block gets a `budget` line. Without `CPU_MAX` every `run` starts
 at once and takes no ticket, so it needs no `--install`.
 
 ## Setup
@@ -135,6 +142,7 @@ The config, `my-load.conf`:
 | `EVERY` | `1m` | how often the collector measures (its job's interval); `0` no collector, `my-load` then says so |
 | `KEEP` | `14d` | the days of records kept |
 | `CPU_MAX` | empty | the CPU budget: the share of the cores (`67%`, from `1%` to `100%`) the work `my-load run` starts may use at once; empty: no budget, every `run` starts at once |
+| `SWAP_MAX` | `8G` | the swap in use (whole GB) over which memory is full: a `run` that asks cores then waits while another such run runs; empty: memory not counted |
 | `VOLUMES` | empty | more folders listed at each measurement, beside every mounted volume's root: the time a listing takes is what a hung disk looks like |
 | `NAMERS` | empty | commands that name processes, one a line: each reads a JSON line per process (pid, ppid, user, start, command) and prints `<pid>` TAB `<kind>` TAB `<what>` for each it knows; the first to name a process wins |
 | `NAMER_USER` | empty | the user every namer runs as (never root); empty: site.conf's `MY_USER`, the machine's main user |
