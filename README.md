@@ -60,7 +60,10 @@ that what's alone.
 **`my-load explain [<SPAN>]`** says why the load was what it was. Its first lines are the verdict: the load's range
 and, at its peak, how many threads were running (state R) and how many in uninterruptible wait (U: a disk, nearly
 always). More waiting than running is `waiting on disks, not CPU`; more running than cores is `more to run than
-cores`; neither is said as the two counts alone. Then, of the processes that ran or waited:
+cores` when CPU busy is at least 50% (or unknown), else `runnable, not CPU-bound` (never contradicting a low busy
+share, as under memory/swap pressure or stalled spawns); neither is said as the counts alone. Non-zero swap and
+memory pressure (`mem_level >= 2`) appear beside the counts and in the span summary. Then, of the processes that
+ran or waited:
 - **a row per command** -- the processes of one program, user, what and volume, shown with the words their
   commands share and `...` where they differ (`doveadm fetch ... mailbox ai`): the most at once and when, the
   minutes it was there, its oldest process's age; below it the user, the what and the volume. A process's volume

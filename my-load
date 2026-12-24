@@ -2102,24 +2102,38 @@ def missing_line(records: list[LoadRecord], span: Span, every: int, now: float) 
     return [f"{n - len(miss)} of {n} {unit} recorded: none at {times} (collector not started)"]
 
 
-Verdict = Literal["disks", "cpu", "neither"]
+CPU_BUSY_MIN: Final = 0.50                  # under half the cores busy: "more to run than cores" would contradict busy
+Verdict = Literal["disks", "cpu", "stalled", "neither"]
 VERDICT_SAID: Final[dict[str, str]] = {"disks": "waiting on disks, not CPU", "cpu": "more to run than cores",
-                                       "neither": ""}
+                                       "stalled": "runnable, not CPU-bound", "neither": ""}
 
 
-def verdict(running: int, waiting: int, cores: int) -> Verdict:
+def verdict(r: LoadRecord) -> Verdict:
     """The one place that decides what a load is made of: more waiting than running is disks; more
-    running than cores is CPU; else neither, said as the two counts alone."""
+    running than cores is CPU only when busy is at least half the machine (or unknown), else runnable
+    without CPU saturation (never contradicting a low busy share); else neither, said as the counts
+    alone."""
+    running, waiting = st(r, "R"), st(r, "U")
     if waiting > running:
         return "disks"
-    if running > cores:
-        return "cpu"
+    if running > r.cores:
+        return "stalled" if r.span > 0 and busy_share(r) < CPU_BUSY_MIN else "cpu"
     return "neither"
+
+
+def mem_said(level: int, swap: float) -> str:
+    """Non-normal swap / memory-pressure suffix for counts(); empty when calm."""
+    parts: list[str] = []
+    if swap >= 0.1:
+        parts.append(f"swap {swap:.1f} G")
+    if level >= 2:
+        parts.append(f"mem {'critical' if level >= 4 else 'warn'} ({level})")
+    return "; " + ", ".join(parts) if parts else ""
 
 
 def counts(r: LoadRecord) -> str:
     return (f"{st(r, 'R')} running (R), {st(r, 'U')} in disk wait (U); {r.cores} cores, "
-            f"busy {pct(busy_share(r)) if r.span > 0 else '-'}")
+            f"busy {pct(busy_share(r)) if r.span > 0 else '-'}{mem_said(r.mem_level, r.swap)}")
 
 
 def chain(w: WhatRow) -> str:
@@ -2132,7 +2146,7 @@ def load_now(r: LoadRecord, now: float, every: int, host: str, width: int, budge
     if now - r.t > 2 * max(every, 60):
         return [f" >>> load on {host}: no record since {time.strftime('%Y-%m-%d %H:%M', time.localtime(r.t))} "
                 f"({fmt_age(now - r.t)} ago) -- the collector is not running (EVERY = {dur_word(every) if every else '0'})"]
-    v = verdict(st(r, "R"), st(r, "U"), r.cores)
+    v = verdict(r)
     lines = [f" >>> load on {host}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(r.t))}: {fmt_load(r.load[0])}"
              + (f" -- {VERDICT_SAID[v]}" if v != "neither" else ""),
              f"now  {counts(r)}"] + ([f"     {budget}"] if budget else [])
@@ -2334,13 +2348,27 @@ def load_explain(records: list[LoadRecord], label: str, host: str, verbose: bool
     waited; -V every user and each process of the peak."""
     peak = max(records, key=lambda r: r.load[0])
     lo, hi = min(r.load[0] for r in records), max(r.load[0] for r in records)
-    v = verdict(st(peak, "R"), st(peak, "U"), peak.cores)
+    v = verdict(peak)
     more = sum(st(r, "U") > st(r, "R") for r in records)
+    busys = [busy_share(r) for r in records if r.span > 0]
+    busy_s = ("" if not busys else
+              f"busy {pct(min(busys))}, " if pct(min(busys)) == pct(max(busys))
+              else f"busy {pct(min(busys))}-{pct(max(busys))}, ")
+    span_lines = [f"  the span   {busy_s}more waiting than running in {more} of {len(records)} minutes"]
+    swaps = [r.swap for r in records]
+    pressured = sum(r.mem_level >= 2 for r in records)
+    mem_parts: list[str] = []
+    if max(swaps) >= 0.1:
+        s_lo, s_hi = f"{min(swaps):.1f}", f"{max(swaps):.1f}"
+        mem_parts.append(f"swap {s_lo} G" if s_lo == s_hi else f"swap {s_lo}-{s_hi} G")
+    if pressured:
+        mem_parts.append(f"mem pressure in {pressured} of {len(records)} minutes")
+    if mem_parts:
+        span_lines.append(f"             {', '.join(mem_parts)}")
     lines = [f" >>> load on {host}, {label}: {count}",
              f"load {fmt_load(lo)}-{fmt_load(hi)}, at {hm(peak.t)} {fmt_load(peak.load[0])}"
              + (f": {VERDICT_SAID[v]}" if v != "neither" else ""),
-             f"  at {hm(peak.t)}   {counts(peak)}",
-             f"  the span   more waiting than running in {more} of {len(records)} minutes", ""]
+             f"  at {hm(peak.t)}   {counts(peak)}"] + span_lines + [""]
     groups: dict[tuple[str, str, str, str], Group] = {}
     vols: dict[str, tuple[int, float]] = {}
     for r in records:
@@ -3417,10 +3445,35 @@ def t_explain(t: T) -> None:
 
 def t_explain_adv(t: T) -> None:
     now = f"now={at('2026-12-08', '12:00')}"
-    t.put([rec(at(DAY7, "10:00"), 40.0, states=(("R", 30), ("U", 2)))])
+    t.put([rec(at(DAY7, "10:00"), 40.0, busy=0.85 * 60 * 18, states=(("R", 30), ("U", 2)))])
     rc, o, _ = t.run("explain", DAY7, "10:00-10:00", plant=now)
-    t.is_("ADVERSARIAL: 30 R and 2 U on 18 cores: more to run than cores, never waiting on disks",
-          (rc, o.splitlines()[1], "waiting on disks" in o), (0, "load 40.0-40.0, at 10:00 40.0: more to run than cores", False))
+    t.is_("ADVERSARIAL: 30 R and 2 U on 18 cores at 85% busy: more to run than cores, never waiting on disks",
+          (rc, o.splitlines()[1], "waiting on disks" in o, "swap" in o),
+          (0, "load 40.0-40.0, at 10:00 40.0: more to run than cores", False, False))
+    # Real case (ada 2026-12-24 02:21-02:25): load 64.6-117, 75-139 R, 0-1 U, busy 39%-62%, swap 17.2-19.7 G,
+    # mem_level 2 in 3 of 5 minutes -- verdict must never contradict busy 39% with 'more to run than cores'.
+    stall = [
+        rec(at(DAY7, "02:21"), 64.6, busy=0.48 * 60 * 18, mem_level=2, swap=19.7, states=(("R", 139), ("U", 1))),
+        rec(at(DAY7, "02:22"), 99.7, busy=0.40 * 60 * 18, mem_level=2, swap=19.3, states=(("R", 100), ("U", 1))),
+        rec(at(DAY7, "02:23"), 110.0, busy=0.39 * 60 * 18, mem_level=2, swap=19.2, states=(("R", 90), ("U", 0))),
+        rec(at(DAY7, "02:24"), 117.0, busy=0.39 * 60 * 18, mem_level=1, swap=19.1, states=(("R", 75), ("U", 0))),
+        rec(at(DAY7, "02:25"), 76.9, busy=0.62 * 60 * 18, mem_level=1, swap=17.2, states=(("R", 40), ("U", 4))),
+    ]
+    t.put(stall)
+    rc, o, _ = t.run("explain", DAY7, "02:21-02:25", plant=now)
+    t.is_("ADVERSARIAL (ada 2026-12-24 02:21-02:25): 75 R on 18 cores at 39% busy: runnable, not CPU-bound, "
+          "never 'more to run than cores'",
+          (rc, o.splitlines()[1], "more to run than cores" in o),
+          (0, "load 64.6-117, at 02:24 117: runnable, not CPU-bound", False))
+    t.has("...peak line names swap beside busy", o.splitlines()[2], "18 cores, busy 39%; swap 19.1 G")
+    t.has("...span line names busy range, swap range and memory pressure minutes", "\n".join(o.splitlines()[3:5]),
+          "busy 39%-62%, more waiting than running in 0 of 5 minutes\n             swap 17.2-19.7 G, mem pressure in 3 of 5 minutes")
+    now_lines = load_now(stall[3], stall[3].t + 10, 60, "ada", 100)
+    t.is_("ADVERSARIAL: now on the same 39%-busy peak agrees -- runnable, not CPU-bound, with swap",
+          (now_lines[0], "more to run than cores" in now_lines[0], "swap 19.1 G" in now_lines[1]),
+          (f" >>> load on ada, {DAY7} 02:24: 117 -- runnable, not CPU-bound", False, True))
+    t.has("...and mem_level >= 2 names mem warn (2) beside swap",
+          load_now(stall[0], stall[0].t + 10, 60, "ada", 100)[1], "swap 19.7 G, mem warn (2)")
     t.put([rec(at(DAY7, "10:00"), 4.0, states=(("R", 3), ("U", 2)))])
     rc, o, _ = t.run("explain", DAY7, "10:00-10:00", plant=now)
     t.is_("ADVERSARIAL: 3 R and 2 U: the two counts, neither verdict",
