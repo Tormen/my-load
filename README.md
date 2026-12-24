@@ -34,10 +34,13 @@ my-rollout's: `my-rollout load-whats`) for the first four kinds and names the re
 
 Each number is of the whole machine: 100% is every core busy for the whole minute. CPU a process's children used
 before they ended counts for that process's what, less what a minute before had counted already under the child's
-own: every second counts once, so the whats and `not seen` add up to the machine's busy share. Measured above it
-(`collect`'s line says both: `busy 50% (charged 120 of 60 CPU-s)`), all are scaled down to it. What the collector
-could not charge to anyone -- a process whose
+own: every second counts once, so the whats and `not seen` add up to the machine's busy share. A process already
+running before the last look yet absent from it counts 0 for that minute (never its whole life); what is still
+measured above the busy time (`collect`'s line says both: `busy 50% (charged 120 of 60 CPU-s)`) is scaled down
+to it. What the collector could not charge to anyone -- a process whose
 parent ended with it between two looks -- is the row `not seen`: the machine's busy time less everything charged.
+A record on disk whose whats charge more CPU than the machine was busy (e.g. written before 0.12) is left out of
+the ranking and the timeline's CPU column, and counted in a line under the ranking.
 A minute's whats under 1% of a core, none of their processes in disk wait, are summed into the row `the rest`
 (about 580 of 600 on a quiet minute); the ranking lists both sums last, with no `since`. A namer that failed or took over `NAMER_TO` is said in that minute's row; its processes are then named by program
 and user.

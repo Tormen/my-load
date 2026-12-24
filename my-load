@@ -1087,7 +1087,9 @@ def same_proc(p: Proc | None, old: Seen) -> bool:
 
 def rises(rows: list[Proc], prev: LoadState) -> tuple[dict[int, float], dict[int, float]]:
     """Each process's CPU seconds since PREV, its own and its ended children's, each second once -- and what
-    is still owed after it (LoadState.owed). A pid PREV knew under another start counts whole; none is below 0.
+    is still owed after it (LoadState.owed). A pid PREV knew under another start, or not at all, counts whole
+    only when it started since PREV; one already running before PREV gets 0 (its cumulative figures are its
+    whole life, not this span). None is below 0.
 
     An ended process is in its reaper's child figure whole, with all it had reaped itself, so what PREV had
     counted of it comes off there. The reaper is the nearest ancestor that still runs, or one further up:
@@ -1099,9 +1101,15 @@ def rises(rows: list[Proc], prev: LoadState) -> tuple[dict[int, float], dict[int
     child: dict[int, float] = {}
     for p in rows:
         old = prev.procs.get(p.pid)
-        known = old is not None and same_proc(p, old)
-        own[p.pid] = max(0.0, p.cpu - old.cpu) if old is not None and known else p.cpu
-        child[p.pid] = max(0.0, p.child_cpu - old.child_cpu) if old is not None and known else p.child_cpu
+        if old is not None and same_proc(p, old):
+            own[p.pid] = max(0.0, p.cpu - old.cpu)
+            child[p.pid] = max(0.0, p.child_cpu - old.child_cpu)
+        elif p.start >= prev.t - START_SLACK:
+            own[p.pid] = p.cpu
+            child[p.pid] = p.child_cpu
+        else:
+            own[p.pid] = 0.0
+            child[p.pid] = 0.0
 
     def take_off(secs: float, pid: int) -> tuple[float, int]:
         """SECS off the child figures of PID and its ancestors; what is left, and the nearest one running."""
@@ -1178,7 +1186,8 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         cpu[names[p.pid].name] += rise[p.pid]
         ucpu[p.user] += rise[p.pid]
         io[p.pid] = ((max(0, p.read - old.read), max(0, p.written - old.written))
-                     if old is not None and same_proc(p, old) else (p.read, p.written))
+                     if old is not None and same_proc(p, old)
+                     else ((p.read, p.written) if p.start >= prev.t - START_SLACK else (0, 0)))
 
     def parent_cmd(p: Proc) -> str:
         q = by_pid.get(p.ppid)
@@ -2019,6 +2028,14 @@ def share_of(w: WhatRow, r: LoadRecord) -> float:
     return w.cpu / (r.span * r.cores) if r.span > 0 and r.cores > 0 else 0.0
 
 
+def cpu_over_busy(r: LoadRecord) -> bool:
+    """True when R's whats charge more CPU than the machine was busy (beyond per-row rounding):
+    its CPU attribution cannot be trusted (e.g. records written before 0.12)."""
+    if r.span <= 0:
+        return False
+    return sum(w.cpu for w in r.whats if w.name != NOT_SEEN) > r.busy + 0.01 + 0.001 * len(r.whats)
+
+
 def what_load(w: WhatRow, r: LoadRecord) -> float:
     """The load a what made: the cores it kept busy, plus its processes in disk wait."""
     return (w.cpu / r.span if r.span > 0 else 0.0) + w.waiting
@@ -2240,15 +2257,17 @@ def timeline(records: list[LoadRecord], span: Span, what: str, verbose: bool, ev
         machine = sum(r.span * r.cores for r in rs)
         busy = pct(sum(r.busy for r in rs) / machine) if machine else "-"
         row = f"{time.strftime(fmt, time.localtime(k * size - time.localtime(rs[0].t).tm_gmtoff)):<{lw}}  {load:>{13 if many else 5}}  {busy:>4}  {max(st(r, 'U') for r in rs):>4}"
+        sound = [r for r in rs if not cpu_over_busy(r)]
+        smach = sum(r.span * r.cores for r in sound)
         if what:
-            mine = [(w, r) for r in rs for w in r.whats if matches(w.name, what)]
+            mine = [(w, r) for r in sound for w in r.whats if matches(w.name, what)]
             cpu = sum(w.cpu for w, _ in mine)
             mem = max((w.mem for w, _ in mine), default=0)
             disk = sum(w.read + w.written for w, _ in mine)
-            row += f"  {pct(cpu / machine) if machine else '-':>5}  {cpu:>5.0f}  {fmt_bytes(mem):>5}  {fmt_bytes(disk):>5}"
+            row += f"  {pct(cpu / smach) if smach else '-':>5}  {f'{cpu:.0f}' if sound else '-':>5}  {fmt_bytes(mem):>5}  {fmt_bytes(disk):>5}"
         else:
             loadw: defaultdict[str, float] = defaultdict(float)
-            for r in rs:
+            for r in sound:
                 for w in r.whats:
                     loadw[w.name] += what_load(w, r)
             total = sum(loadw.values())
@@ -2265,21 +2284,23 @@ def timeline(records: list[LoadRecord], span: Span, what: str, verbose: bool, ev
 
 
 def since(name: str, records: list[LoadRecord], earlier: Callable[[float], list[LoadRecord]]) -> float | None:
-    """The start of the last unbroken run of records in which NAME is above 1% -- going back before
-    the span (EARLIER: the records before a time) while the run lasts."""
+    """The start of the last unbroken run of sound records in which NAME is above 1% -- going back
+    before the span (EARLIER: the records before a time) while the run lasts."""
     def above(r: LoadRecord) -> bool:
         return any(w.name == name and share_of(w, r) > 0.01 for w in r.whats)
-    last = next((i for i in range(len(records) - 1, -1, -1) if above(records[i])), -1)
+    last = next((i for i in range(len(records) - 1, -1, -1) if not cpu_over_busy(records[i]) and above(records[i])), -1)
     if last < 0:
         return None
     t = records[last].t
     chunk = records[:last]
     while True:
         for r in reversed(chunk):
+            if cpu_over_busy(r):
+                continue
             if not above(r):
                 return t
             t = r.t
-        chunk = earlier(t)
+        chunk = earlier(chunk[0].t if chunk else t)
         if not chunk:
             return t
 
@@ -2296,9 +2317,14 @@ class Rank:
 
 def ranking(records: list[LoadRecord], what: str, verbose: bool, earlier: Callable[[float], list[LoadRecord]],
             width: int) -> list[str]:
-    machine = sum(r.span * r.cores for r in records)
+    sound = [r for r in records if not cpu_over_busy(r)]
+    bad = len(records) - len(sound)
+    unit = "record" if len(records) == 1 else "records"
+    if not sound:
+        return [f"no record ranked: {bad} of {len(records)} {unit} charged more CPU than the machine was busy"] if bad else []
+    machine = sum(r.span * r.cores for r in sound)
     ranks: dict[str, Rank] = {}
-    for r in records:
+    for r in sound:
         for w in r.whats:
             if what and not matches(w.name, what):
                 continue
@@ -2308,12 +2334,13 @@ def ranking(records: list[LoadRecord], what: str, verbose: bool, earlier: Callab
             k.disk += w.read + w.written
             if share_of(w, r) > k.peak:
                 k.peak, k.peak_t = share_of(w, r), r.t
+    note = [f"{bad} of {len(records)} {unit} left out of the ranking: charged more CPU than the machine was busy"] if bad else []
     if not ranks:
-        return [f"no what's name holds '{what}' in this span"] if what else []
-    end_day = time.localtime(records[-1].t)[:3]
+        return ([f"no what's name holds '{what}' in this span"] if what else []) + note
+    end_day = time.localtime(sound[-1].t)[:3]
 
     def row(k: Rank) -> str:
-        s = since(k.name, records, earlier) if k.name not in SUMS else None
+        s = since(k.name, sound, earlier) if k.name not in SUMS else None
         when = "" if s is None else (hm(s) if time.localtime(s)[:3] == end_day else time.strftime("%b %d", time.localtime(s)))
         return (f"{cut(k.name, 26):<26} {pct(k.cpu / machine) if machine else '-':>5} {pct(k.peak):>4} "
                 f"{hm(k.peak_t) if k.peak else '':<5}  {when:>6} {k.cpu:>6.0f} {fmt_bytes(k.mem):>6} {fmt_bytes(k.disk):>6}")
@@ -2325,7 +2352,7 @@ def ranking(records: list[LoadRecord], what: str, verbose: bool, earlier: Callab
     lines += [row(ranks[s]).rstrip() for s in SUMS if s in ranks]
     if rest:
         lines.append(f"{cut(f'{len(rest)} more under 1%: -V', 26):<26} {pct(sum(k.cpu for k in rest) / machine) if machine else '-':>5}")
-    return lines
+    return lines + note
 
 
 def disks_block(records: list[LoadRecord]) -> list[str]:
@@ -3168,6 +3195,30 @@ def t_pid_reused(t: T) -> None:
           (2.0, None, 0.0))
 
 
+def t_unseen_old(t: T) -> None:
+    t.collect("a", 1000.0, [ps_row(10, 1, "active", cpu=0.0, start=500.0)], ticks=[0, 100])
+    t.collect("b", 1060.0, [
+        ps_row(10, 1, "active", cpu=30.0, start=500.0),
+        ps_row(20, 1, "oldmissed", cpu=5000.0, child=2000.0, start=100.0, read=1_000_000_000),
+        ps_row(21, 1, "newborn", cpu=10.0, start=1020.0),
+    ], ticks=[50, 200])
+    t.collect("c", 1120.0, [
+        ps_row(10, 1, "active", cpu=30.0, start=500.0),
+        ps_row(20, 1, "oldmissed", cpu=5012.0, child=2000.0, start=100.0, read=1_000_005_000),
+        ps_row(21, 1, "newborn", cpu=10.0, start=1020.0),
+    ], ticks=[100, 300])
+    b, c = t.stored()[1], t.stored()[2]
+    t.is_("ADVERSARIAL: a process already running before the last look yet absent from it is not charged its lifetime "
+          "(and does not distort scaling); a newborn is charged whole",
+          (what_in(b, "oldmissed"), getattr(what_in(b, "active"), "cpu", None),
+           getattr(what_in(b, "newborn"), "cpu", None), getattr(what_in(b, NOT_SEEN), "cpu", None),
+           getattr(what_in(b, REST), "read", None)),
+          (None, 30.0, 10.0, 20.0, 0))
+    t.is_("...and on the next look its real delta counts",
+          (getattr(what_in(c, "oldmissed"), "cpu", None), getattr(what_in(c, "oldmissed"), "read", None)),
+          (12.0, 5000))
+
+
 def t_rest(t: T) -> None:
     def procs(k: float) -> list[dict[str, object]]:
         return [ps_row(10, 1, "big", cpu=30.0 * k), ps_row(11, 1, "edge", cpu=0.6 * k),
@@ -3388,9 +3439,10 @@ def t_view_twice(t: T) -> None:
 
 def t_since(t: T) -> None:
     m = 60.0 * 18
-    recs = [rec(at("2026-12-06", hhmm), whats=(wrow("early", 0.2 * m),)) for hhmm in ("23:57", "23:58", "23:59")]
+    recs = [rec(at("2026-12-06", hhmm), busy=0.5 * m, whats=(wrow("early", 0.2 * m),)) for hhmm in ("23:57", "23:58", "23:59")]
     for hhmm, there in (("00:00", True), ("00:01", True), ("00:02", False), ("00:03", True), ("00:04", True)):
-        recs.append(rec(at(DAY7, hhmm), whats=(wrow("early", 0.2 * m),) + ((wrow("gappy", 0.1 * m),) if there else ())))
+        recs.append(rec(at(DAY7, hhmm), busy=0.5 * m,
+                        whats=(wrow("early", 0.2 * m),) + ((wrow("gappy", 0.1 * m),) if there else ())))
     t.put(recs)
     rc, o, _ = t.run("00:01-00:04", plant=f"now={at(DAY7, '12:00')}")
     rank = {r.split()[0]: r.split() for r in section(o, "what ")}
@@ -3398,6 +3450,33 @@ def t_since(t: T) -> None:
           (rc, rank.get("early", ["?"] * 9)[4:6]), (0, ["Dec", "06"]))
     t.is_("ADVERSARIAL: a what with a one-minute break: its since is after the break",
           rank.get("gappy", ["?"] * 9)[4], "00:03")
+
+
+def t_over_busy_view(t: T) -> None:
+    """The real case (ada, 2026-12-23 18:07:47): pre-0.12 record charging 7800 CPU-s (722%, 130 cores)
+    on 18 cores while busy was 777.6 CPU-s (72%), beside a sound 18:08 record."""
+    day = "2026-12-23"
+    m = 60.0 * 18
+    bad = rec(at(day, "18:07", 47), 20.4, busy=0.72 * m,
+              whats=(wrow("my-ai's supervisors", 7800.0, "my-ai"), wrow(NOT_SEEN, 0.0, "none")))
+    good = rec(at(day, "18:08", 47), 14.7, busy=0.63 * m,
+               whats=(wrow("my-ai", 150.0, "tool"), wrow(NOT_SEEN, 0.63 * m - 150.0, "none")))
+    t.put([bad, good])
+    now = f"now={at(day, '19:00')}"
+    rc, o, _ = t.run(day, "18:07-18:08", plant=now)
+    rows = section(o, "time")
+    rank = section(o, "what ")
+    t.is_("ADVERSARIAL (ada 2026-12-23 18:07): over-busy minute left out of ranking (no 722%) and named; "
+          "timeline keeps load and busy without bogus 'the most'",
+          (rc, "722%" in o, rows[0], rank[0].split()[:3], rank[-1]),
+          (0, False, "18:07   20.4   72%     0", ["my-ai", "14%", "14%"],
+           "1 of 2 records left out of the ranking: charged more CPU than the machine was busy"))
+    rc2, o2, _ = t.run(day, "18:07-18:07", plant=now)
+    t.is_("ADVERSARIAL: every record over-busy: none ranked, said honestly",
+          (rc2, "722%" in o2, "no record ranked: 1 of 1 record charged more CPU than the machine was busy" in o2),
+          (0, False, True))
+    rc3, o3, _ = t.run(day, "18:08-18:08", plant=now)
+    t.is_("all minutes sound: no extra note printed", (rc3, "left out of the ranking" in o3), (0, False))
 
 
 def t_view_no_ps(t: T) -> None:
@@ -4183,6 +4262,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: a process reaped after its reaper was read is counted once", t_reaped_late),
     ("collect: more charged than the machine was busy is held to the busy time", t_within_busy),
     ("collect: a reused pid -- the old one's CPU is not subtracted from the new", t_pid_reused),
+    ("collect: an older process absent from the last look is not charged its lifetime", t_unseen_old),
     ("collect: a namer that hangs -- the record is written within NAMER_TO and says so", t_namer_hangs),
     ("collect: the namers name, the first wins, the rest by program and user", t_namer_names),
     ("collect: not seen is busy less charged, 0 when charged is more", t_not_seen),
@@ -4196,6 +4276,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("view: 10:41-10:45 -- the top what and its since, the slow listing, the disk, 4 records of 5", t_view_case),
     ("view: a minute recorded twice -- the header's count is the last line's", t_view_twice),
     ("view: since before the span, and after a break", t_since),
+    ("view: records charging more CPU than busy (ada 18:07) are left out of the ranking and named", t_over_busy_view),
     ("view: prints where ps fails -- it starts no ps", t_view_no_ps),
     ("view: the storm -- now names who started 300 ps", t_storm),
     ("view: the default is now and 24 hourly rows; 1h is 30 rows", t_default),
