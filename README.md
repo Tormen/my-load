@@ -33,7 +33,10 @@ my-rollout's: `my-rollout load-whats`) for the first four kinds and names the re
 | system | `<program>` | the same, of a user that is no person's (root, `_spotlight`): `mds_stores`, `bztransmit` |
 
 Each number is of the whole machine: 100% is every core busy for the whole minute. CPU a process's children used
-before they ended counts for that process's what. What the collector could not charge to anyone -- a process whose
+before they ended counts for that process's what, less what a minute before had counted already under the child's
+own: every second counts once, so the whats and `not seen` add up to the machine's busy share. Measured above it
+(`collect`'s line says both: `busy 50% (charged 120 of 60 CPU-s)`), all are scaled down to it. What the collector
+could not charge to anyone -- a process whose
 parent ended with it between two looks -- is the row `not seen`: the machine's busy time less everything charged.
 A minute's whats under 1% of a core, none of their processes in disk wait, are summed into the row `the rest`
 (about 580 of 600 on a quiet minute); the ranking lists both sums last, with no `since`. A namer that failed or took over `NAMER_TO` is said in that minute's row; its processes are then named by program
@@ -171,6 +174,18 @@ my-docs: WARNING: LOAD_CONTAINER_PREFIX names my-load, not on the job's PATH -- 
 ```
 
 ## Learned
+
+### 2026-12-24 12:58  #FROM:`proc_pid_rusage` and `sysctl KERN_PROC` on own test processes (ada, Darwin 27.0.0, as me)
+
+- An ended child not yet reaped still answers `proc_pid_rusage` with its own and its children's CPU; its parent's
+  `ri_child_*` rises only at the reaping, and then by the child's whole life (own 0.2 s + its child's 0.3 s: +0.50).
+- A parent that ignores SIGCHLD gets each ended child's CPU TWICE in `ri_child_*` (0.4 s: +0.80, 0.7 s: +1.40); one
+  that waits (`waitpid`, `wait4`, `waitid`) gets it once. Such a parent has the flag 0x40000000 in `kinfo_proc`'s
+  `p_flag`: 3 of 818 processes did (screensharingd, its agent, UserEventAgent), launchd not.
+
+What follows for my-load: launchd's figure holds the whole life of everything it reaps, so the collector takes off
+what it had counted of an ended process wherever in the tree that shows up; macOS's own double count is left to
+the scaling down to the busy time.
 
 ### 2026-12-17 01:02  #FROM:,rollout/2026-12-17_005655_my-load_harness-measure-ada/ada.me.log@a62ad0bd06 (ada, 18 cores, as me, load 9.5 at its start)
 

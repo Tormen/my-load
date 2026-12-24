@@ -991,19 +991,22 @@ class Seen:
     """What the last look counted for one process."""
     start: float
     ppid: int
-    cpu: float                              # own + ended children's, then
+    cpu: float                              # own, then
+    child_cpu: float                        # its ended (reaped) children's, then
     read: int
     written: int
 
 
 @dataclass(frozen=True)
 class LoadState:
-    """The last look: per pid what it counted, the host's ticks, the disks' totals, each volume's disk."""
+    """The last look: per pid what it counted, the host's ticks, the disks' totals, each volume's disk, and
+    per pid the CPU seconds of ended processes counted already that no reaper's figure showed yet (rises)."""
     t: float
     ticks: tuple[int, int]
     disks: dict[str, tuple[int, int]]
     procs: dict[int, Seen]
     disk_of: dict[str, str]                 # "<device> <mount>": disk
+    owed: dict[int, float]
 
 
 def state_read(path: str) -> LoadState | None:
@@ -1014,9 +1017,10 @@ def state_read(path: str) -> LoadState | None:
         return LoadState(
             t=jf(d["t"]), ticks=(ji(tk[0]), ji(tk[1])),
             disks={k: (ji(jl(v)[0]), ji(jl(v)[1])) for k, v in jo(d["disks"]).items()},
-            procs={int(k): Seen(jf(jl(v)[0]), ji(jl(v)[1]), jf(jl(v)[2]), ji(jl(v)[3]), ji(jl(v)[4]))
+            procs={int(k): Seen(jf(jl(v)[0]), ji(jl(v)[1]), jf(jl(v)[2]), jf(jl(v)[3]), ji(jl(v)[4]), ji(jl(v)[5]))
                    for k, v in jo(d["procs"]).items()},
-            disk_of={k: js(v) for k, v in jo(d["disk_of"]).items()})
+            disk_of={k: js(v) for k, v in jo(d["disk_of"]).items()},
+            owed={int(k): jf(v) for k, v in jo(d["owed"]).items()})
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
@@ -1026,9 +1030,9 @@ def state_read(path: str) -> LoadState | None:
 
 def state_write(path: str, s: LoadState) -> None:
     json_replace(path, {"t": s.t, "ticks": list(s.ticks), "disks": {k: list(v) for k, v in s.disks.items()},
-                        "procs": {str(k): [v.start, v.ppid, round(v.cpu, 4), v.read, v.written]
+                        "procs": {str(k): [v.start, v.ppid, round(v.cpu, 4), round(v.child_cpu, 4), v.read, v.written]
                                   for k, v in s.procs.items()},
-                        "disk_of": s.disk_of})
+                        "disk_of": s.disk_of, "owed": {str(k): round(v, 4) for k, v in s.owed.items()}})
 
 
 def json_replace(path: str, d: object) -> None:
@@ -1081,21 +1085,44 @@ def same_proc(p: Proc | None, old: Seen) -> bool:
     return p is not None and abs(p.start - old.start) < START_SLACK
 
 
-def rises(rows: list[Proc], prev: LoadState) -> dict[int, float]:
-    """Each process's CPU seconds since PREV -- its own and its ended children's, each second once: a
-    child PREV saw that its parent reaped since is in the parent's figure whole, so the part PREV had
-    counted already is taken off it. A pid PREV knew under another start counts whole; none is below 0."""
+def rises(rows: list[Proc], prev: LoadState) -> tuple[dict[int, float], dict[int, float]]:
+    """Each process's CPU seconds since PREV, its own and its ended children's, each second once -- and what
+    is still owed after it (LoadState.owed). A pid PREV knew under another start counts whole; none is below 0.
+
+    An ended process is in its reaper's child figure whole, with all it had reaped itself, so what PREV had
+    counted of it comes off there. The reaper is the nearest ancestor that still runs, or one further up:
+    launchd reaps a process whose parent ended first. So the seconds come off each running ancestor in turn,
+    as far as its child figure rose. Those no figure shows yet -- the process was reaped after its reaper was
+    read -- are owed to the next look, and to that one only."""
     by_pid = {p.pid: p for p in rows}
-    got: dict[int, float] = {}
+    own: dict[int, float] = {}
+    child: dict[int, float] = {}
     for p in rows:
         old = prev.procs.get(p.pid)
-        now = p.cpu + p.child_cpu
-        got[p.pid] = max(0.0, now - old.cpu) if old is not None and same_proc(p, old) else now
+        known = old is not None and same_proc(p, old)
+        own[p.pid] = max(0.0, p.cpu - old.cpu) if old is not None and known else p.cpu
+        child[p.pid] = max(0.0, p.child_cpu - old.child_cpu) if old is not None and known else p.child_cpu
+
+    def take_off(secs: float, pid: int) -> tuple[float, int]:
+        """SECS off the child figures of PID and its ancestors; what is left, and the nearest one running."""
+        nearest = 0
+        while secs > 0 and pid in prev.procs:
+            if same_proc(by_pid.get(pid), prev.procs[pid]):
+                nearest = nearest or pid
+                took = min(secs, child[pid])
+                child[pid] -= took
+                secs -= took
+            pid = prev.procs[pid].ppid
+        return secs, nearest
+    for pid, secs in prev.owed.items():
+        take_off(secs, pid)
+    owed: defaultdict[int, float] = defaultdict(float)
     for pid, old in prev.procs.items():
-        parent = prev.procs.get(old.ppid)
-        if not same_proc(by_pid.get(pid), old) and parent is not None and same_proc(by_pid.get(old.ppid), parent):
-            got[old.ppid] = max(0.0, got[old.ppid] - old.cpu)
-    return got
+        if not same_proc(by_pid.get(pid), old):
+            left, nearest = take_off(old.cpu + old.child_cpu, old.ppid)
+            if left > 0 and nearest:
+                owed[nearest] += left
+    return {pid: own[pid] + child[pid] for pid in own}, dict(owed)
 
 
 @dataclass(frozen=True)
@@ -1104,6 +1131,7 @@ class Look:
     rec: LoadRecord
     state: LoadState
     rise: dict[int, float]                  # pid -> CPU s since the last look; {} for a first look
+    charged: float                          # their sum as measured, before it was held to the busy time
 
 
 def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
@@ -1125,15 +1153,23 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         if f"{dev} {mp}" not in disk_of:
             disk_of[f"{dev} {mp}"] = src.disk_of(dev, mp)
     mount_disk = {mp: disk_of[f"{dev} {mp}"] for dev, mp in mounts}
-    seen = {p.pid: Seen(p.start, p.ppid, p.cpu + p.child_cpu, p.read, p.written) for p in rows}
-    state = LoadState(t, ticks, totals, seen, disk_of)
+    seen = {p.pid: Seen(p.start, p.ppid, p.cpu, p.child_cpu, p.read, p.written) for p in rows}
+    state = LoadState(t, ticks, totals, seen, disk_of, {})
     span = t - prev.t if prev else 0.0
     if prev is None or span <= 0:
         listings, refused = finish()
         return Look(LoadRecord(t, 0.0, load, cores, 0.0, level, swap, tuple(sorted(listings.items())),
-                               tuple(refused), (), (), tuple(sorted(threads.items())), (), 0, (), ()), state, {})
+                               tuple(refused), (), (), tuple(sorted(threads.items())), (), 0, (), ()), state, {}, 0.0)
     names, said = whats(rows, c)
-    rise = rises(rows, prev)
+    rise, owed = rises(rows, prev)
+    state = dataclasses.replace(state, owed=owed)
+    d_busy, d_all = ticks[0] - prev.ticks[0], ticks[1] - prev.ticks[1]
+    busy = span * cores * d_busy / d_all if d_all > 0 and d_busy >= 0 else 0.0
+    charged = sum(rise.values())
+    if charged > busy > 0:
+        # the machine did no more than its busy time; what is over it is the moment between reading the
+        # processes and the ticks, or macOS counting an ended child twice (a parent that ignores SIGCHLD)
+        rise = {pid: secs * busy / charged for pid, secs in rise.items()}
     cpu: defaultdict[str, float] = defaultdict(float)
     io: dict[int, tuple[int, int]] = {}
     ucpu: defaultdict[str, float] = defaultdict(float)
@@ -1143,9 +1179,6 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         ucpu[p.user] += rise[p.pid]
         io[p.pid] = ((max(0, p.read - old.read), max(0, p.written - old.written))
                      if old is not None and same_proc(p, old) else (p.read, p.written))
-    d_busy, d_all = ticks[0] - prev.ticks[0], ticks[1] - prev.ticks[1]
-    busy = span * cores * d_busy / d_all if d_all > 0 and d_busy >= 0 else 0.0
-    charged = sum(cpu.values())
 
     def parent_cmd(p: Proc) -> str:
         q = by_pid.get(p.ppid)
@@ -1216,7 +1249,7 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         tuple(sorted((UserRow(u, len(ps_), round(ucpu[u], 3), sum(p.state[:1] in ("R", "U") for p in ps_))
                       for u, ps_ in users.items()), key=lambda x: -x.procs)),
         said)
-    return Look(rec, state, rise)
+    return Look(rec, state, rise, charged)
 
 
 def needs_root(cmd: str) -> None:
@@ -1266,7 +1299,8 @@ def cmd_collect(c: Conf) -> int:
             f"no what, {time.monotonic() - t0:.2f} s")
     else:
         n = sum(w.name not in SUMS for w in rec.whats)
-        out(f" >>> load: {hm(rec.t)} recorded -- load {fmt_load(rec.load[0])}, busy {pct(busy_share(rec))}, "
+        out(f" >>> load: {hm(rec.t)} recorded -- load {fmt_load(rec.load[0])}, busy {pct(busy_share(rec))} "
+            f"(charged {look.charged:.0f} of {rec.busy:.0f} CPU-s), "
             f"{n} what{'' if n == 1 else 's'} over 1% of a core, {time.monotonic() - t0:.2f} s"
             + "".join(f"; {f}" for f in failed))
     return 0
@@ -3064,6 +3098,63 @@ def t_child_once(t: T) -> None:
           [(u.user, u.cpu) for u in c.users], [("me", 1.0)])
 
 
+def t_tree_ended(t: T) -> None:
+    """The real case (ada, 2026-12-24 08:47): 'launchd (root) 26% 3221%', 35167 CPU-s in one minute of 18 cores."""
+    def init(child: float) -> dict[str, object]:
+        return ps_row(1, 0, "/sbin/launchd", user="root", uid=0, cpu=100.0, child=child, start=1.0)
+    m = 60.0 * 18
+    before = [init(1000.0), ps_row(10, 1, "supervisor", cpu=50.0, child=17000.0, start=500.0),
+              ps_row(20, 10, "session", cpu=100.0, child=17000.0, start=500.0),
+              ps_row(30, 20, "worker", cpu=900.0, start=500.0)]
+    ended = 50.0 + 17000.0 + 100.0 + 17000.0 + 900.0
+    t.collect("a", 1000.0, before, cores=18, ticks=[0, 1000])
+    t.collect("b", 1060.0, [init(1000.0 + ended + 117.0)], cores=18, ticks=[500, 2000])
+    r = t.stored()[-1]
+    la = what_in(r, "launchd (root)")
+    t.is_("ADVERSARIAL: a whole tree ended in one minute (ada 08:47): launchd carries its last 117 s, not its lifetime's",
+          (getattr(la, "cpu", None), r.busy), (117.0, m / 2))
+    rk = next((x for x in ranking([r], "", False, lambda _t: [], 120) if x.startswith("launchd")), "")
+    t.is_("...so the ranking's peak is a share the machine can reach, not 3221%", rk.split()[2:4], ["11%", "11%"])
+
+
+def t_orphan_ended(t: T) -> None:
+    def look(ended: bool) -> list[dict[str, object]]:
+        k = 1.0 if ended else 0.0
+        rows = [ps_row(1, 0, "/sbin/launchd", user="root", uid=0, child=205.0 * k, start=1.0),
+                ps_row(10, 1, "harness", cpu=20.0 * k, child=30.0 * k, start=500.0)]
+        return rows if ended else [*rows, ps_row(20, 10, "shell", cpu=30.0, start=500.0),
+                                   ps_row(30, 20, "daemon", cpu=200.0, start=500.0)]
+    t.collect("a", 1000.0, look(False))
+    t.collect("b", 1060.0, look(True))
+    r = t.stored()[-1]
+    t.is_("ADVERSARIAL: a process whose parent ended first is reaped by launchd: its counted seconds come off launchd's "
+          "figure, none off the 20 s the harness ran itself",
+          [getattr(what_in(r, n), "cpu", None) for n in ("harness", "launchd (root)")], [20.0, 5.0])
+
+
+def t_reaped_late(t: T) -> None:
+    def init(child: float) -> dict[str, object]:
+        return ps_row(1, 0, "/sbin/launchd", user="root", uid=0, child=child, start=1.0)
+    t.collect("a", 1000.0, [init(0.0), ps_row(10, 1, "prog", cpu=500.0, start=500.0)])
+    t.collect("b", 1060.0, [init(0.0)])
+    t.collect("c", 1120.0, [init(504.0)])
+    t.collect("d", 1180.0, [init(514.0)])
+    t.is_("ADVERSARIAL: a process reaped after launchd was read: the next look's figure holds only its last 4 s; the "
+          "look after that takes nothing off",
+          [getattr(what_in(r, "launchd (root)"), "cpu", None) for r in t.stored()[2:]], [4.0, 10.0])
+
+
+def t_within_busy(t: T) -> None:
+    t.collect("a", 1000.0, [ps_row(10, 1, "x"), ps_row(11, 1, "y", user="you")], ticks=[0, 100])
+    rc, o, _ = t.collect("b", 1060.0, [ps_row(10, 1, "x", cpu=90.0), ps_row(11, 1, "y", cpu=30.0, user="you")],
+                         ticks=[50, 200])
+    r = t.stored()[-1]
+    t.is_("ADVERSARIAL: 120 s charged on a machine busy for 60: every share held to it, whats and users alike",
+          (rc, [(w.name, w.cpu) for w in r.whats], sorted((u.user, u.cpu) for u in r.users)),
+          (0, [("x", 45.0), ("y", 15.0), (NOT_SEEN, 0.0)], [("me", 45.0), ("you", 15.0)]))
+    t.has("...and the collector's line says what it measured", o, "busy 50% (charged 120 of 60 CPU-s)")
+
+
 def t_pid_reused(t: T) -> None:
     P = ps_row(10, 1, "parentprog", cpu=1.0, start=500.0)
     t.collect("a", 1000.0, [P, ps_row(50, 10, "oldprog", cpu=2.0, start=600.0)])
@@ -3145,8 +3236,8 @@ def t_not_seen(t: T) -> None:
     recs = t.stored()
     t.is_("not seen: the machine's busy seconds (half of 2 cores x 60 s) less what was charged (10)",
           getattr(what_in(recs[1], NOT_SEEN), "cpu", None), 50.0)
-    t.is_("ADVERSARIAL: charged more than busy: not seen is 0, never below",
-          getattr(what_in(recs[2], NOT_SEEN), "cpu", None), 0.0)
+    t.is_("ADVERSARIAL: charged more than busy (100 of 60): not seen is 0, never below, and x holds the 60",
+          [getattr(what_in(recs[2], n), "cpu", None) for n in (NOT_SEEN, "x")], [0.0, 60.0])
 
 
 def t_volume(t: T) -> None:
@@ -3197,7 +3288,7 @@ def t_collect_root(t: T) -> None:
     t.collect("d", 1000.0, [])
     rc, o, _ = t.collect("e", 1060.0, [ps_row(10, 1, "x", cpu=1.0)])
     t.is_("collect: its one line", (rc, re.sub(r"\d", "N", o)),
-          (0, " >>> load: NN:NN recorded -- load N.N, busy NN%, N what over N% of a core, N.NN s\n"))
+          (0, " >>> load: NN:NN recorded -- load N.N, busy NN% (charged N of NN CPU-s), N what over N% of a core, N.NN s\n"))
 
 
 def t_namer_add(t: T) -> None:
@@ -4087,6 +4178,10 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("records: a .gz and a plain file of one span read as one", t_gz_plain),
     ("records: KEEP 2d removes the third day, and nothing that is no record file", t_keep),
     ("collect: a child seen once, then ended, is counted once", t_child_once),
+    ("collect: a whole tree ended between two looks -- launchd is not charged its lifetime (3221%)", t_tree_ended),
+    ("collect: an ended process whose parent ended first comes off launchd's figure", t_orphan_ended),
+    ("collect: a process reaped after its reaper was read is counted once", t_reaped_late),
+    ("collect: more charged than the machine was busy is held to the busy time", t_within_busy),
     ("collect: a reused pid -- the old one's CPU is not subtracted from the new", t_pid_reused),
     ("collect: a namer that hangs -- the record is written within NAMER_TO and says so", t_namer_hangs),
     ("collect: the namers name, the first wins, the rest by program and user", t_namer_names),
