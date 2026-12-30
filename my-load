@@ -921,9 +921,9 @@ def namer_user_ids(user: str) -> tuple[int | None, int | None, list[int] | None,
     return pw.pw_uid, pw.pw_gid, os.getgrouplist(user, pw.pw_gid), pw.pw_dir
 
 
-def ask_namer(cmd: str, rows: str, c: Conf) -> tuple[dict[int, What], str]:
-    """The names NAMERS command CMD gives, run by /bin/sh as NAMER_USER in a clean environment,
-    its processes killed after NAMER_TO; and what it did, said in a few words."""
+def run_as_namer_user(cmd: str, text: str, c: Conf, timeout: float) -> tuple[int, str, str] | str:
+    """CMD run by /bin/sh as NAMER_USER in a clean environment, TEXT on its stdin, its processes killed
+    after TIMEOUT: its (rc, stdout, stderr), or why there is none."""
     user = c.namer_user or pwd.getpwuid(os.geteuid()).pw_name
     uid, gid, groups, home = namer_user_ids(user)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "USER": user, "LOGNAME": user}
@@ -932,21 +932,30 @@ def ask_namer(cmd: str, rows: str, c: Conf) -> tuple[dict[int, What], str]:
                              stderr=subprocess.PIPE, env=env, text=True, start_new_session=True, cwd="/",
                              user=uid, group=gid, extra_groups=groups)
     except OSError as e:
-        return {}, f"cannot run: {e.strerror}"
+        return f"cannot run: {e.strerror}"
     try:
-        o, e = p.communicate(rows, timeout=c.namer_to)
+        o, e = p.communicate(text, timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         p.communicate()
-        return {}, f"over {dur_word(c.namer_to)}: killed, its processes named by program and user"
+        return f"over {dur_word(timeout)}: killed"
+    return p.returncode, o, e
+
+
+def ask_namer(cmd: str, rows: str, c: Conf) -> tuple[dict[int, What], str]:
+    """The names NAMERS command CMD gives within NAMER_TO; and what it did, said in a few words."""
+    got = run_as_namer_user(cmd, rows, c, c.namer_to)
+    if isinstance(got, str):
+        return {}, f"{got}, its processes named by program and user"
+    rc, o, e = got
     names: dict[int, What] = {}
     for line in o.splitlines():
         m = re.fullmatch(r"(\d+)\t([a-z][a-z-]*)\t(.+)", line.strip("\n"))
         if m:
             names.setdefault(int(m.group(1)), What(m.group(3).strip(), m.group(2)))
-    if p.returncode != 0:
+    if rc != 0:
         first = (e.strip().splitlines() or ["no message"])[0]
-        return names, f"rc {p.returncode}: {first[:120]}"
+        return names, f"rc {rc}: {first[:120]}"
     return names, f"named {len(names)}"
 
 
