@@ -127,6 +127,20 @@ get at once, `swap` the collector's last (`null`: no measure under two `EVERY` o
 why; the view's `now` block gets a `budget` line. Without `CPU_MAX` every `run` starts
 at once and takes no ticket, so it needs no `--install`.
 
+**fseventsd is restarted when it holds too much memory.** macOS's file event service can start to grow and then
+never stops: at 33 GB it filled a Mac's swap, and all that waits on the budget stood still. With
+`FSEVENTSD_MEMORY_MAX` set (`500M`), the collector looks at it each minute, and over that size it records the full
+message queues (`lsmp -a`: whose owner does not read what it is sent), ends it with TERM, with KILL when it still
+runs 30 s later, and waits for the one launchd starts in its place. A program that watches folders may miss the
+changes of that moment. It happens once in `FSEVENTSD_RESTART_PAUSE`: grown again within it, one mail goes out
+through `WARN_COMMAND`, and the next restart comes by itself when the pause is over. What makes it grow is not
+known: this treats the symptom. The last 50 restarts are in `<records>/fseventsd.json`, before and after; the view
+and `explain` show those of their span:
+
+```
+fseventsd restarted 2026-12-30 22:00: 33.0 G, swap 19.3 GB -> 7 M, swap 3.7 GB (TERM, pid 312 -> 4711)
+```
+
 ## Setup
 
 On the Mac to watch, as root: `my-load --install` -- the collector's LaunchDaemon (`my-load.collect`, every
@@ -143,6 +157,7 @@ processes registers its namer from its own `--install`, as root: `my-load namer 
 command into `NAMERS` of the LOCAL config once; it refuses while no user would run it (`NAMER_USER` empty and
 site.conf names no `MY_USER`). `my-load namer`, as any user, lists `NAMERS` as the next collection runs them, one
 command a line, so that `--install` can check its add at once (`last` shows a namer only after a collection).
+`my-load --test-mail`, as root, sends one test warning through `WARN_COMMAND` just as the collector sends a real one.
 
 The config, `my-load.conf`:
 
@@ -154,7 +169,10 @@ The config, `my-load.conf`:
 | `SWAP_MAX` | `8G` | the swap in use (whole GB) over which memory is full: a `run` that asks cores then waits while another such run runs; empty: memory not counted |
 | `VOLUMES` | empty | more folders listed at each measurement, beside every mounted volume's root: the time a listing takes is what a hung disk looks like |
 | `NAMERS` | empty | commands that name processes, one a line: each reads a JSON line per process (pid, ppid, user, start, command) and prints `<pid>` TAB `<kind>` TAB `<what>` for each it knows; the first to name a process wins |
-| `NAMER_USER` | empty | the user every namer runs as (never root); empty: site.conf's `MY_USER`, the machine's main user |
+| `FSEVENTSD_MEMORY_MAX` | empty | the memory (`500M`, `1G`) over which macOS's file event service is restarted; empty: never |
+| `FSEVENTSD_RESTART_PAUSE` | `6h` | the time after a restart of it in which it is not restarted again |
+| `WARN_COMMAND` | empty | the command that gets a warning as a whole mail (`Subject:` line, empty line, text) on its stdin and exits 0 once it took it; empty: a warning is in the collector's log only |
+| `NAMER_USER` | empty | the user every namer and `WARN_COMMAND` run as (never root); empty: site.conf's `MY_USER`, the machine's main user |
 | `NAMER_TO` | `10s` | how long one namer may take |
 
 ## For a tool: the site's prefix
@@ -177,6 +195,17 @@ my-docs: WARNING: LOAD_CONTAINER_PREFIX names my-load, not on the job's PATH -- 
 ```
 
 ## Learned
+
+### 2026-12-30 22:14  #FROM:my-load's own minute records of fseventsd (an 18-core Mac, Darwin 27.0.0)
+
+- It starts to grow within one minute and never stops: 2026-12-22 04:53 59 MB, 1.7 GB after 1 h, 26 GB after 19 h;
+  2026-12-29 23:02 73 MB, 418 MB after 7 min, 2 GB after 1 h, 33.6 GB after 23 h, its CPU over 100% from the third
+  hour on.
+- Ended by hand at 33 GB: the new one held 7.5 MB, the swap went from 19.3 to 3.7 GB, memory pressure from 2 to 1.
+- A listener on `/` stopped for 4 minutes did not make it grow: a program that does not read is not enough alone.
+
+What follows for my-load: the healthy sizes seen (7-73 MB) lie far below `500M`, and a growth passes it within
+some ten minutes.
 
 ### 2026-12-24 12:58  #FROM:`proc_pid_rusage` and `sysctl KERN_PROC` on own test processes (ada, Darwin 27.0.0, as me)
 

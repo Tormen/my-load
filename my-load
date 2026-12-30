@@ -143,7 +143,8 @@ VOLUMES=""
 ## to name a process wins (`my-load namer add <COMMAND>` puts one here)
 NAMERS=""
 
-## the user every namer runs as (never root); empty: the site's main user (site.conf's MY_USER)
+## the user every namer and WARN_COMMAND run as (never root); empty: the site's main user
+## (site.conf's MY_USER)
 NAMER_USER=""
 
 ## how long one namer may take
@@ -156,6 +157,18 @@ CPU_MAX=""
 ## the swap in use over which memory is full: a run that asks cores then waits while another
 ## such run runs, whatever CPU_MAX leaves free ("8G"); empty: memory is not counted
 SWAP_MAX="8G"
+
+## the memory macOS's file event service (fseventsd) may hold, its compressed and swapped memory
+## included ("500M", "1G"): over it the collector restarts it; empty: never
+FSEVENTSD_MEMORY_MAX=""
+
+## the shortest time between two such restarts; over FSEVENTSD_MEMORY_MAX again before that, a
+## warning goes out, once, and the restart waits
+FSEVENTSD_RESTART_PAUSE="6h"
+
+## the command a warning is handed to, a whole mail (Subject, an empty line, the text) on its stdin,
+## run as NAMER_USER, e.g. "sendmail me"; empty: warnings stay in the collector's log
+WARN_COMMAND=""
 """
 
 ASSIGN: Final = re.compile(r'^[ \t]*([A-Za-z_][A-Za-z0-9_]*)="([^"$`]*)"[ \t]*$', re.M)
@@ -223,6 +236,9 @@ class Conf:
     namer_to: float
     cpu_max: float                  # CPU_MAX as a share of 1; 0.0: no budget
     swap_max: float                 # SWAP_MAX in GB; 0.0: memory not counted
+    fseventsd_max: int              # FSEVENTSD_MEMORY_MAX in bytes; 0: fseventsd never restarted
+    fseventsd_pause: int            # FSEVENTSD_RESTART_PAUSE in s
+    warn_command: str               # WARN_COMMAND; empty: warnings stay in the log
     records: str                   # DATA_BASE_DIR/my-load
     logs: str                       # LOG_BASE_DIR/my-load
     host: str
@@ -276,6 +292,20 @@ def gigabytes(v: str, key: str) -> float:
     return float(m.group(1))
 
 
+def memory_size(v: str, key: str) -> int:
+    """KEY's "NM" or "NG" in bytes, 1M or more; empty: 0, off."""
+    if not v.strip():
+        return 0
+    m = re.fullmatch(r"(\d{1,6})([MG])", v.strip())
+    if not m or int(m.group(1)) == 0:
+        err("053", f'{key} "{v}" is no size -- whole megabytes or gigabytes, e.g. "500M", "1G"; empty: off')
+    return int(m.group(1)) * {"M": 10 ** 6, "G": 10 ** 9}[m.group(2)]
+
+
+def size_word(n: int) -> str:
+    return f"{n // 10 ** 9}G" if n % 10 ** 9 == 0 else f"{n // 10 ** 6}M"
+
+
 def dur_word(s: float) -> str:
     n = int(s)
     for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
@@ -312,6 +342,9 @@ def read_conf() -> Conf:
     return Conf(every=every, keep=keep // 86400, volumes=lines_of(kv["VOLUMES"]), namers=lines_of(kv["NAMERS"]),
                 namer_user=kv["NAMER_USER"].strip() or site.user, namer_to=float(duration(kv["NAMER_TO"], "NAMER_TO")),
                 cpu_max=share(kv["CPU_MAX"], "CPU_MAX"), swap_max=gigabytes(kv["SWAP_MAX"], "SWAP_MAX"),
+                fseventsd_max=memory_size(kv["FSEVENTSD_MEMORY_MAX"], "FSEVENTSD_MEMORY_MAX"),
+                fseventsd_pause=duration(kv["FSEVENTSD_RESTART_PAUSE"], "FSEVENTSD_RESTART_PAUSE"),
+                warn_command=kv["WARN_COMMAND"].strip(),
                 records=f"{site.data}/{NAME}", logs=f"{site.logs}/{NAME}",
                 host=site.host or socket.gethostname().split(".")[0],
                 local=env or (f"{site.local}/{NAME}.conf" if site.local else ""), files=tuple(files))
@@ -645,6 +678,8 @@ class LoadSource(Protocol):
     def memory(self) -> tuple[int, float]: ...             # (level, swap GB)
     def listing(self, path: str) -> None: ...
     def threads(self) -> dict[str, int]: ...               # threads per state
+    def full_ports(self) -> list[str]: ...                 # each full message queue, as full_ports_of says it
+    def end(self, p: Proc, sig: signal.Signals, wait: float) -> bool: ...  # SIG to P; True: gone within WAIT s
 
 
 _LIB: list[ctypes.CDLL] = []
@@ -798,6 +833,30 @@ class MacSource:
                     got[RUN_STATES.get(int.from_bytes(info.raw[24:28], "little"), "?")] += 1
         return dict(got)
 
+    def full_ports(self) -> list[str]:
+        try:
+            p = subprocess.run(["/usr/bin/lsmp", "-a"], capture_output=True, text=True, errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=LSMP_TO)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return [f"not read: {e}"]
+        return full_ports_of(p.stdout) if p.returncode == 0 else [f"not read: lsmp rc {p.returncode}"]
+
+    def end(self, p: Proc, sig: signal.Signals, wait: float) -> bool:
+        def seen() -> Literal["runs", "gone", "unknown"]:
+            info = pid_info(p.pid)
+            if info == UNSEEN:
+                return "unknown"
+            return "runs" if info is not None and abs(info[1] - p.start) < START_SLACK else "gone"
+        if seen() == "runs":                    # never a pid that may be another's by now
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(p.pid, sig)
+        end = time.monotonic() + wait
+        while seen() != "gone":
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.5)
+        return True
+
 
 class FileSource:
     """A look read from a JSON file: the tests' machine."""
@@ -853,6 +912,18 @@ class FileSource:
         if "threads" in self.d:
             return {k: ji(v) for k, v in jo(self.d["threads"]).items()}
         return dict(Counter(p.state[:1] for p in self.procs()))
+
+    def full_ports(self) -> list[str]:
+        return full_ports_of(js(self.d.get("lsmp", "")))
+
+    def end(self, p: Proc, sig: signal.Signals, wait: float) -> bool:
+        """"ends_on": the signal that ends it; the machine is then the file's "after"."""
+        with open(js(self.d["signals"]), "a") as fh:
+            fh.write(f"{sig.name} {p.pid}\n")
+        if self.d.get("ends_on") != sig.name:
+            return False
+        self.d.update(jo(self.d["after"]))
+        return True
 
 
 def source() -> LoadSource:
@@ -1149,6 +1220,7 @@ class Look:
     state: LoadState
     rise: dict[int, float]                  # pid -> CPU s since the last look; {} for a first look
     charged: float                          # their sum as measured, before it was held to the busy time
+    fseventsd: Proc | None                  # macOS's file event service, as it ran at the look
 
 
 def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
@@ -1176,7 +1248,8 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
     if prev is None or span <= 0:
         listings, refused = finish()
         return Look(LoadRecord(t, 0.0, load, cores, 0.0, level, swap, tuple(sorted(listings.items())),
-                               tuple(refused), (), (), tuple(sorted(threads.items())), (), 0, (), ()), state, {}, 0.0)
+                               tuple(refused), (), (), tuple(sorted(threads.items())), (), 0, (), ()), state, {}, 0.0,
+                    fseventsd_in(rows))
     names, said = whats(rows, c)
     rise, owed = rises(rows, prev)
     state = dataclasses.replace(state, owed=owed)
@@ -1267,7 +1340,187 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         tuple(sorted((UserRow(u, len(ps_), round(ucpu[u], 3), sum(p.state[:1] in ("R", "U") for p in ps_))
                       for u, ps_ in users.items()), key=lambda x: -x.procs)),
         said)
-    return Look(rec, state, rise, charged)
+    return Look(rec, state, rise, charged, fseventsd_in(rows))
+
+
+# ---------------------------------------------------------------------------
+# fseventsd: macOS's file event service, restarted when it holds too much memory
+
+LSMP_TO: Final = 60.0                       # s for the list of full message queues
+TERM_TO: Final = 30.0                       # s it gets to end on TERM, then KILL
+KILL_TO: Final = 10.0
+AGAIN_TO: Final = 20.0                      # s for launchd to start the new one; all four under collect.lock's 300 s
+WARN_TO: Final = 60.0                       # s WARN_COMMAND may take
+FULL_PORTS_MAX: Final = 200
+RESTARTS_KEPT: Final = 50
+
+
+def fseventsd_in(rows: Iterable[Proc]) -> Proc | None:
+    """launchd's own fseventsd, root's: ended, launchd starts it again."""
+    return next((p for p in rows if p.uid == 0 and p.ppid == 1 and program(p.command) == "fseventsd"), None)
+
+
+def full_ports_of(text: str) -> list[str]:
+    """`lsmp -a`'s receiving ports whose message queue is full -- its owner does not read -- each as
+    "<messages>/<limit> (<pid>) : <program> <port> <- <who may send to it>", those fseventsd sends to first."""
+    got: list[str] = []
+    who = port = ""
+    senders: list[str] = []
+
+    def flush() -> None:
+        if port:
+            got.append(f"{port} <- {', '.join(senders[:4]) or 'nobody listed'}")
+    for line in text.splitlines():
+        if line.startswith("Process ("):
+            flush()
+            who, port, senders = line.strip()[len("Process "):], "", []
+        elif re.match(r"0x[0-9a-f]+\s", line):
+            flush()
+            port, senders = "", []
+            m = re.search(r"\srecv\S*\s.*\s[YN]\s+(\d+)\s+(\d+)\s", line)
+            if m and 0 < int(m.group(1)) <= int(m.group(2)):
+                port = f"{m.group(2)}/{m.group(1)} {who} {line.split()[0]}"
+        elif port and "<-" in line:
+            h = re.search(r"(\(\d+\) .*)$", line.rstrip())
+            senders.append(h.group(1) if h else "?")
+            if "fseventsd" in senders[-1]:
+                senders.insert(0, senders.pop())
+    flush()
+    return sorted(got, key=lambda x: "fseventsd" not in x.partition(" <- ")[2])[:FULL_PORTS_MAX]
+
+
+@dataclass(frozen=True)
+class Restart:
+    """One restart of fseventsd. Written before the signal, so an interrupted one still counts for the
+    pause: `ended` is then "" and the after figures are 0."""
+    t: float
+    pid: int
+    mem: int                                # bytes, before
+    swap: float                             # GB, before
+    full_ports: tuple[str, ...]             # before
+    ended: str = ""                         # TERM or KILL: the signal that ended it; "still runs"
+    pid_after: int = 0                      # 0: no new one seen
+    mem_after: int = 0
+    swap_after: float = 0.0
+    warned: bool = False                    # it grew again within the pause, and that was told
+
+
+def restarts_path(c: Conf) -> str:
+    return os.path.join(c.records, "fseventsd.json")
+
+
+def restarts_read(c: Conf) -> list[Restart]:
+    """The restarts kept, the oldest first. A file that cannot be read is an error, never "none": the
+    pause would be lost."""
+    path = restarts_path(c)
+    try:
+        with open(path) as fh:
+            return [Restart(jf(x["t"]), ji(x["pid"]), ji(x["mem"]), jf(x["swap"]),
+                            tuple(js(p) for p in jl(x["full_ports"])), js(x["ended"]), ji(x["pid_after"]),
+                            ji(x["mem_after"]), jf(x["swap_after"]), x["warned"] is True)
+                    for x in map(jo, jl(json.load(fh)))]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        err("054", f"{path} not read ({e}) -- it holds when fseventsd was last restarted; put it right or remove it")
+
+
+def restarts_write(c: Conf, all_: list[Restart]) -> None:
+    json_replace(restarts_path(c), [dataclasses.asdict(r) for r in all_[-RESTARTS_KEPT:]])
+
+
+def restart_said(r: Restart) -> str:
+    """R in one line: when, from what to what, and by which signal."""
+    head = f"fseventsd restarted {day_of(r.t)} {hm(r.t)}: {fmt_bytes(r.mem)}, swap {r.swap:.1f} GB"
+    if not r.ended:
+        return f"{head} -> not recorded (interrupted)"
+    if not r.pid_after:
+        return f"{head} -> {'it ' + r.ended if r.ended == 'still runs' else r.ended + ', no new one seen'} (pid {r.pid})"
+    return (f"{head} -> {fmt_bytes(r.mem_after)}, swap {r.swap_after:.1f} GB "
+            f"({r.ended}, pid {r.pid} -> {r.pid_after})")
+
+
+def fseventsd_check(src: LoadSource, c: Conf, p: Proc | None, swap: float) -> None:
+    """Restart fseventsd when P, as the look saw it, holds more than FSEVENTSD_MEMORY_MAX -- once in
+    FSEVENTSD_RESTART_PAUSE; within it, one warning. What makes it grow stays: the full message
+    queues recorded before each restart are there to find it."""
+    if not c.fseventsd_max or p is None or p.mem <= c.fseventsd_max:
+        return
+    now = src.now()
+    done = restarts_read(c)
+    over = f"{fmt_bytes(p.mem)} over FSEVENTSD_MEMORY_MAX {size_word(c.fseventsd_max)}"
+    if done and now - done[-1].t < c.fseventsd_pause:
+        if not done[-1].warned:
+            again = done[-1].t + c.fseventsd_pause
+            text = (f"fseventsd, macOS's file event service, holds {over} (pid {p.pid}) within "
+                    f"{dur_word(c.fseventsd_pause)} of its last restart (FSEVENTSD_RESTART_PAUSE).\n"
+                    f"{restart_said(done[-1])}\n"
+                    f"The next restart: {day_of(again)} {hm(again)}, by itself, if it is still over.\n"
+                    f"The full message queues before each restart: {restarts_path(c)}\n")
+            how = warn_mail(c, f"{c.host}: fseventsd grew again: {over}", text)
+            warn(f"fseventsd holds {over} again, restarted {hm(done[-1].t)}, the next {hm(again)}: {how}")
+            if how.startswith("told") or not c.warn_command:
+                restarts_write(c, [*done[:-1], dataclasses.replace(done[-1], warned=True)])
+        return
+    r = Restart(now, p.pid, p.mem, round(swap, 2), tuple(src.full_ports()))
+    restarts_write(c, [*done, r])
+    ended = next((s.name.removeprefix("SIG") for s, to in ((signal.SIGTERM, TERM_TO), (signal.SIGKILL, KILL_TO))
+                  if src.end(p, s, to)), "still runs")
+    new: Proc | None = None
+    until = time.monotonic() + AGAIN_TO
+    while ended != "still runs" and new is None and time.monotonic() < until:
+        new = fseventsd_in(src.procs())
+        if new is None:
+            time.sleep(poll_s)
+    r = dataclasses.replace(r, ended=ended, pid_after=new.pid if new else 0, mem_after=new.mem if new else 0,
+                            swap_after=round(src.memory()[1], 2))
+    restarts_write(c, [*done, r])
+    warn(f"{restart_said(r)} -- it held {over}; {len(r.full_ports)} full message queue(s) in {restarts_path(c)}")
+
+
+def warn_mail(c: Conf, subject: str, text: str) -> str:
+    """SUBJECT and TEXT as a mail on WARN_COMMAND's stdin; what it did, "told [rc 0]" when it took it."""
+    if not c.warn_command:
+        return "WARN_COMMAND empty, only this log says so"
+    got = run_as_namer_user(c.warn_command, f"Subject: {NAME}: {subject}\n\n{text}", c, WARN_TO)
+    if isinstance(got, str):
+        return f"WARN_COMMAND {got}"
+    rc, _, e = got
+    if rc == 0:
+        return f"told [rc {rc}]"
+    return f"WARN_COMMAND failed [rc {rc}]: {(e.strip().splitlines() or ['no message'])[0][:120]}"
+
+
+def cmd_test_mail(c: Conf) -> int:
+    """--test-mail: one test warning, handed over exactly as the collector hands over a real one."""
+    needs_root(f"{NAME} --test-mail")
+    if not c.warn_command:
+        err("055", f"WARN_COMMAND is empty: no warning is mailed -- set it ({', '.join(c.files) or 'no config file'})")
+    needs_namer_user(c)
+    how = warn_mail(c, f"{c.host}: test mail", f"A test of {NAME} --test-mail: a warning of {NAME}'s arrives like this.\n")
+    if not how.startswith("told"):
+        err("056", f"the test mail did not go out: {how}")
+    out(f" >>> test mail handed to `{c.warn_command}` as {c.namer_user} {how.removeprefix('told ')}")
+    return 0
+
+
+def restarts_in(c: Conf, span: Span) -> list[str]:
+    """A line for each restart of fseventsd in SPAN, for the view."""
+    if not os.access(restarts_path(c), os.R_OK):
+        return []
+    try:
+        return [restart_said(r) for r in restarts_read(c) if span.start <= r.t < span.end]
+    except Err as e:
+        return [e.msg]
+
+
+def needs_namer_user(c: Conf) -> None:
+    """Refuse to run a user's command as root."""
+    if c.namer_user in ("", "root"):
+        err("018", f"NAMER_USER is {'root' if c.namer_user else 'empty'} while "
+                   f"{'NAMERS' if c.namers else 'WARN_COMMAND'} is set"
+                   f"{'' if c.namer_user else f' and the site names no MY_USER ({site_conf})'} -- root would run a "
+                   f"user's command as root; set NAMER_USER to the user they run as ({', '.join(c.files)})")
 
 
 def needs_root(cmd: str) -> None:
@@ -1278,10 +1531,8 @@ def needs_root(cmd: str) -> None:
 def cmd_collect(c: Conf) -> int:
     """One look, appended to today's records, under the lock <records>/collect.lock."""
     needs_root(f"{NAME} collect")
-    if c.namers and c.namer_user in ("", "root"):
-        err("018", f"NAMER_USER is {'root' if c.namer_user else 'empty'} while NAMERS is set"
-                   f"{'' if c.namer_user else f' and the site names no MY_USER ({site_conf})'} -- root would run a "
-                   f"user's command as root; set NAMER_USER to the user the namers run as ({', '.join(c.files)})")
+    if c.namers or c.warn_command:
+        needs_namer_user(c)
     os.makedirs(c.records, mode=0o755, exist_ok=True)
     lock = os.path.join(c.records, "collect.lock")
     try:
@@ -1296,7 +1547,8 @@ def cmd_collect(c: Conf) -> int:
     try:
         PHASE[0] = "looking"
         state_path = os.path.join(c.records, "last.json")
-        look = load_look(source(), c, state_read(state_path))
+        src = source()
+        look = load_look(src, c, state_read(state_path))
         rec = look.rec
         PHASE[0] = "storing the record"
         load_store(c.records, rec, c.keep)
@@ -1305,6 +1557,8 @@ def cmd_collect(c: Conf) -> int:
         if rec.span > 0 and os.path.isdir(d):
             PHASE[0] = "measuring the tickets"
             measured_write(os.path.join(c.records, "measured.json"), measured(look, tickets(d, rec.cores)))
+        PHASE[0] = "checking fseventsd"
+        fseventsd_check(src, c, look.fseventsd, rec.swap)
     finally:
         os.rmdir(lock)
     for path in rec.refused:
@@ -2549,7 +2803,7 @@ def cmd_show(c: Conf, words: list[str]) -> int:
     else:
         lines.append(f" >>> load on {c.host}, {span.label}: {n}, {recs[-1].cores} cores")
     lines += load_view(recs, span, " ".join(rest), OUT.vrb, width(), every, earlier_of(c))
-    tail = missing_line(recs, span, every, now) + notes
+    tail = restarts_in(c, span) + missing_line(recs, span, every, now) + notes
     lines += [""] + tail if tail else []
     for line in lines:
         out(line)
@@ -2570,7 +2824,7 @@ def cmd_explain(c: Conf, words: list[str]) -> int:
         return 0
     lines = load_explain(recs, span.label, c.host, OUT.vrb, width(),
                          records_of(recs, span, c.every or 60, now))
-    tail = missing_line(recs, span, c.every or 60, now) + notes
+    tail = restarts_in(c, span) + missing_line(recs, span, c.every or 60, now) + notes
     for line in lines + ([""] + tail if tail else []):
         out(line)
     return 0
@@ -2632,6 +2886,7 @@ Usage: my-load [-V] [-D] [<SPAN>] [<WHAT>]
        my-load run [--cores <N>] [--priority <P>] <WHAT> -- <COMMAND> [<ARG>]...
        my-load collect                  (root; the collector's job)
        my-load --install                (root)
+       my-load --test-mail              (root)
        my-load namer [-V]
        my-load namer add <COMMAND>      (root)
        my-load --create-config | --version | --run-tests [<FILTER>]
@@ -2659,11 +2914,15 @@ records, a line a minute (EVERY); it starts no ps.
               oldest -- and says so on stderr; a tickets' folder it
               cannot take a ticket in: COMMAND at once, untracked,
               with one WARNING on stderr
-  collect     one measurement appended to today's records
+  collect     one measurement appended to today's records; over
+              FSEVENTSD_MEMORY_MAX it restarts macOS's file event
+              service (fseventsd), once in FSEVENTSD_RESTART_PAUSE
   --install   sets up the collector's LaunchDaemon (EVERY; 0 removes
               it), run through my-fda's launcher my-fda-my-load for
               Full Disk Access, and the records' folder; a second
               run changes nothing
+  --test-mail one test warning through WARN_COMMAND, as the
+              collector sends one
   namer       NAMERS as the next collection runs them, one command
               a line (for tools); -V: who runs them, which files
   namer add   puts COMMAND into NAMERS in the LOCAL config, once: a
@@ -2755,9 +3014,9 @@ def _main(args: list[str]) -> int:
         return create_config(verb.split("=", 1)[1] if "=" in verb else (vargs[0] if vargs else ""))
     if verb.startswith("--") and verb[2:] in VERBS:
         err("034", f"no such option '{verb}' -- you mean `{NAME} {verb[2:]}`")
-    if verb.startswith("-") and verb != "--install":
+    if verb.startswith("-") and verb not in ("--install", "--test-mail"):
         err("035", f"unknown option '{verb}' -- `{NAME} --help`")
-    if verb in ("last", "budget", "collect", "--install") and vargs:
+    if verb in ("last", "budget", "collect", "--install", "--test-mail") and vargs:
         err("036", f"'{verb}' takes no argument: {' '.join(vargs)}")
     if verb == "namer" and vargs[:1] not in ([], ["add"]):
         err("037", f"namer: '{vargs[0]}' -- {NAME} namer lists NAMERS, {NAME} namer add <COMMAND> adds one")
@@ -2773,6 +3032,7 @@ def _main(args: list[str]) -> int:
         "collect": lambda: cmd_collect(c),
         "namer": lambda: cmd_namer_add(c, vargs[1:]) if vargs else cmd_namers(c),
         "--install": lambda: cmd_install(c),
+        "--test-mail": lambda: cmd_test_mail(c),
     }
     return table[verb]()
 
@@ -4083,6 +4343,200 @@ def t_conf_swap_max(t: T) -> None:
               (rc, e.split(":")[0]), (1, "ERROR 052"))
 
 
+def t_conf_memory_size(t: T) -> None:
+    t.is_("FSEVENTSD_MEMORY_MAX: \"500M\", \"1G\" in bytes, empty off",
+          [memory_size(v, "K") for v in ("500M", "1G", "")], [500_000_000, 1_000_000_000, 0])
+    for v in ("500", "0M", "1.5G", "500MB", "1g"):
+        t.conf(f'FSEVENTSD_MEMORY_MAX="{v}"\n')
+        rc, _, e = t.run("last")
+        t.is_(f"ADVERSARIAL: FSEVENTSD_MEMORY_MAX \"{v}\" is refused at the boundary: ERROR 053, rc 1",
+              (rc, e.split(":")[0]), (1, "ERROR 053"))
+
+
+FSEVENTSD: Final = ("/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/"
+                    "Versions/A/Support/fseventsd")
+# an `lsmp -a` of three processes: launchd's queue is empty; the listener's is full and fseventsd sends to it;
+# the other full one has another sender
+LSMP_A: Final = """\
+Process (1) : launchd
+  name      ipc-object    rights     flags   boost  reqs  recv  send sonce oref  qlimit  msgcount  context             identifier  type
+0x00000507  0x1a2b3c01  recv        --------     0  ---      1           N     5         0  0x0000000000000000
+Process (900) : usernoted
+0x00002e03  0x1a2b3c02  recv        --------     0  ---      1           N     6         6  0x0000000000000000
+                  +     send        --------        ---            1         <-                        0x00001303  (17737) NotificationsSettings
+Process (4242) : listener
+0x00003903  0x1a2b3c03  recv        --------     0  ---      1           Y     5         5  0x0000000000000000
+                  +     send        --------        ---            1         <-                        0x00001303  (190) WindowServer
+                  +     send        --------        ---            1         <-                        0x00001304  (312) fseventsd
+"""
+FSEV_FULL: Final = ["5/5 (4242) : listener 0x00003903 <- (312) fseventsd, (190) WindowServer",
+                    "6/6 (900) : usernoted 0x00002e03 <- (17737) NotificationsSettings"]
+
+
+def fsev_row(pid: int, mem: float, **kw: object) -> dict[str, object]:
+    return ps_row(pid, 1, FSEVENTSD, **{"user": "root", "uid": 0, "mem": int(mem), **kw})
+
+
+def fsev_look(t: T, now: float, mem: float, swap: float, ends_on: str = "SIGTERM", pid: int = 312) -> tuple[int, str, str]:
+    """A collection on a Mac whose fseventsd holds MEM; ended by ENDS_ON, launchd's new one holds 7 MB."""
+    return t.collect("fsev", now, [fsev_row(pid, mem)], memory=[2, swap], lsmp=LSMP_A, signals=t.p("signals"),
+                     ends_on=ends_on, after={"procs": [fsev_row(4711, 7e6)], "memory": [1, 3.7]})
+
+
+def signals_sent(t: T) -> list[str]:
+    try:
+        with open(t.p("signals")) as fh:
+            return fh.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def restarts_kept(t: T) -> list[dict[str, object]]:
+    try:
+        with open(os.path.join(t.records(), "fseventsd.json")) as fh:
+            return [jo(x) for x in jl(json.load(fh))]
+    except FileNotFoundError:
+        return []
+
+
+FSEV_CONF: Final = 'SWAP_MAX="16G"\nFSEVENTSD_MEMORY_MAX="500M"\nFSEVENTSD_RESTART_PAUSE="6h"\n'
+
+
+def t_fsev_real_case(t: T) -> None:
+    """ada, 2026-12-30 22:00: fseventsd at 33 GB, swap 19.3 GB over SWAP_MAX 16G."""
+    t.conf(FSEV_CONF)
+    t0 = at("2026-12-30", "22:00")
+    rc, _, e = fsev_look(t, t0, 33e9, 19.3)
+    t.is_("33 GB: ended with TERM, once", (rc, signals_sent(t)), (0, ["SIGTERM 312"]))
+    t.is_("...before and after recorded, the full queues with it, the one fseventsd sends to first",
+          restarts_kept(t), [{"t": t0, "pid": 312, "mem": 33_000_000_000, "swap": 19.3, "full_ports": FSEV_FULL,
+                              "ended": "TERM", "pid_after": 4711, "mem_after": 7_000_000, "swap_after": 3.7,
+                              "warned": False}])
+    said = ("fseventsd restarted 2026-12-30 22:00: 33.0 G, swap 19.3 GB -> 7 M, swap 3.7 GB (TERM, pid 312 -> 4711)")
+    t.has("...and the log says it with its reason", e, f"{said} -- it held 33.0 G over FSEVENTSD_MEMORY_MAX 500M")
+    t.is_("...the minute's record is stored too", [r.swap for r in t.stored()], [19.3])
+    rc, _, e = fsev_look(t, t0 + 60, 7e6, 3.7, pid=4711)
+    t.is_("7 MB: nothing happens", (rc, e, len(signals_sent(t)), len(restarts_kept(t))), (0, "", 1, 1))
+    _, o, _ = t.run("22:00-22:02", plant=f"now={t0 + 120}")
+    t.has("the view of that time names the restart", o, said)
+
+
+def t_fsev_kill(t: T) -> None:
+    t.conf(FSEV_CONF)
+    fsev_look(t, 1000.0, 33e9, 19.3, "SIGKILL")
+    t.is_("TERM does not end it: KILL after it, and the record says KILL",
+          (signals_sent(t), [r["ended"] for r in restarts_kept(t)]), (["SIGTERM 312", "SIGKILL 312"], ["KILL"]))
+    os.remove(os.path.join(t.records(), "fseventsd.json"))
+    _, _, e = fsev_look(t, 2000.0, 33e9, 19.3, "nothing")
+    t.is_("ADVERSARIAL: neither ends it: recorded as still running, never as restarted to 7 MB",
+          [(r["ended"], r["pid_after"]) for r in restarts_kept(t)], [("still runs", 0)])
+    t.has("...and said so", e, "it still runs (pid 312)")
+
+
+def t_fsev_pause(t: T) -> None:
+    mails = t.p("mails")
+    stub = t.p("bin", "stub-mail")
+    with open(stub, "w") as fh:
+        fh.write(f'#!/bin/sh\n[ -e "{t.p("broken")}" ] && {{ echo "no relay" >&2; exit 75; }}\n'
+                 f'cat >> "{mails}"\necho "=END" >> "{mails}"\n')
+    os.chmod(stub, 0o755)
+
+    def mailed() -> str:
+        try:
+            with open(mails) as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return ""
+    t.conf(FSEV_CONF + f'WARN_COMMAND="{stub}"\n')
+    t0 = at("2026-12-30", "10:00")
+    fsev_look(t, t0, 6e8, 1.0)
+    t.is_("a restart alone mails nothing", (len(signals_sent(t)), mailed()), (1, ""))
+    with open(t.p("broken"), "w"):
+        pass
+    _, _, e = fsev_look(t, t0 + 3600, 2e9, 1.0)
+    t.is_("grown again within the pause, the mail refused: said, not marked told",
+          ("WARN_COMMAND failed [rc 75]: no relay" in e, restarts_kept(t)[-1]["warned"]), (True, False))
+    os.remove(t.p("broken"))
+    for minute in (61, 62, 63):
+        fsev_look(t, t0 + minute * 60, 2e9, 1.0)
+    m = mailed()
+    t.is_("...then told ONCE in three more looks, and not restarted", (m.count("=END"), len(signals_sent(t))), (1, 1))
+    t.is_("...a whole mail: its subject, an empty line, the text", m.splitlines()[:2],
+          ["Subject: my-load: ada: fseventsd grew again: 2.0 G over FSEVENTSD_MEMORY_MAX 500M", ""])
+    t.has("...which says when the next restart comes by itself", m, "The next restart: 2026-12-30 16:00, by itself")
+    fsev_look(t, t0 + 6 * 3600, 9e9, 1.0)
+    t.is_("the pause over: restarted again, nothing more mailed",
+          (len(signals_sent(t)), len(restarts_kept(t)), mailed().count("=END")), (2, 2, 1))
+
+
+def t_fsev_interrupted(t: T) -> None:
+    t.conf(FSEV_CONF)
+    os.makedirs(t.records())
+    path = os.path.join(t.records(), "fseventsd.json")
+    t.collect("cut", 1000.0, [fsev_row(312, 33e9)], memory=[2, 19.3], lsmp=LSMP_A)      # dies at the signal
+    t.is_("a restart cut off at its signal is on record", [(r["t"], r["ended"]) for r in restarts_kept(t)],
+          [(1000.0, "")])
+    fsev_look(t, 1060.0, 33e9, 19.3)
+    t.is_("ADVERSARIAL: ...and counts for the pause: no second signal", signals_sent(t), [])
+    with open(path, "w") as fh:
+        fh.write("[{")
+    rc, _, e = fsev_look(t, 1120.0, 33e9, 19.3)
+    t.is_("a record of restarts that cannot be read: ERROR 054, no signal, the minute still stored",
+          (rc, "ERROR 054" in e, signals_sent(t), len(t.stored())), (1, True, [], 3))
+
+
+def t_fsev_off(t: T) -> None:
+    fsev_look(t, 1000.0, 33e9, 19.3)
+    t.is_("FSEVENTSD_MEMORY_MAX unset: 33 GB, and nothing is restarted", (signals_sent(t), restarts_kept(t)), ([], []))
+    t.conf(FSEV_CONF)
+    t.collect("own", 1060.0, [fsev_row(77, 33e9, uid=501, user="me"), {**fsev_row(78, 33e9), "ppid": 50}],
+              signals=t.p("signals"), ends_on="SIGTERM", after={})
+    t.is_("ADVERSARIAL: a user's own fseventsd, and one launchd did not start: left alone", signals_sent(t), [])
+
+
+def t_fsev_end_real(t: T) -> None:
+    """MacSource.end on real processes of the test's own."""
+    src = MacSource()
+
+    def started(code: str) -> tuple[subprocess.Popen[bytes], Proc]:
+        q = subprocess.Popen([sys.executable, "-I", "-S", "-c", code + "; print(1, flush=True); time.sleep(60)"],
+                             stdout=subprocess.PIPE)
+        assert q.stdout is not None
+        q.stdout.readline()
+        info = pid_info(q.pid)
+        assert info is not None
+        threading.Thread(target=q.wait, daemon=True).start()        # reaped at once, as launchd does
+        return q, Proc(q.pid, 1, "me", 501, info[1], "S", "-", "x", "/", 0.0, 0.0, 0, 0, 0)
+    q, p = started("import time")
+    t.is_("ADVERSARIAL: a pid whose start is another's gets no signal",
+          (src.end(dataclasses.replace(p, start=p.start - 60), signal.SIGTERM, 1), pid_info(q.pid) is None), (True, False))
+    t.is_("TERM ends a plain process", src.end(p, signal.SIGTERM, 10), True)
+    _, p = started("import time, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+    t.is_("one that ignores TERM: not gone after its wait; KILL ends it",
+          (src.end(p, signal.SIGTERM, 1), src.end(p, signal.SIGKILL, 10)), (False, True))
+
+
+def t_test_mail(t: T) -> None:
+    rc, _, e = t.run("--test-mail")
+    t.is_("--test-mail not as root: the house line, rc 1", (rc, "sudo my-load --test-mail" in e), (1, True))
+    rc, _, e = t.run("--test-mail", plant="root")
+    t.is_("--test-mail without WARN_COMMAND: ERROR 055, rc 1", (rc, e.split(":")[0]), (1, "ERROR 055"))
+    t.conf(f'WARN_COMMAND="cat > {t.p("mail")}"\n')
+    rc, o, _ = t.run("--test-mail", plant="root")
+    with open(t.p("mail")) as fh:
+        first = fh.readline()
+    t.is_("--test-mail: one mail through WARN_COMMAND, its rc beside it",
+          (rc, "[rc 0]" in o, first), (0, True, "Subject: my-load: ada: test mail\n"))
+    t.conf('WARN_COMMAND="echo no relay >&2; exit 75"\n')
+    rc, _, e = t.run("--test-mail", plant="root")
+    t.is_("--test-mail refused by WARN_COMMAND: ERROR 056 with its rc", (rc, "ERROR 056" in e, "[rc 75]: no relay" in e),
+          (1, True, True))
+    t.site(MY_USER="")
+    rc, _, e = t.run("--test-mail", plant="root")
+    t.is_("no user to run it as: refused, never run as root", (rc, "ERROR 018" in e, "WARN_COMMAND is set" in e),
+          (1, True, True))
+
+
 def t_run_dead_ticket(t: T) -> None:
     t.conf(BUDGET_CONF)
     h = Held(t)
@@ -4261,6 +4715,8 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("config: --create-config, an unknown key, a bad line, GLOBAL then LOCAL, a value over lines", t_config),
     ("config: CPU_MAX \"67%\" a share; \"2/3\", \"0%\", \"101%\" refused (ERROR 042)", t_conf_cpu_max),
     ("config: SWAP_MAX \"8G\" in GB; \"8\", \"0G\", \"8GB\", \"1.5G\" refused (ERROR 052)", t_conf_swap_max),
+    ("config: FSEVENTSD_MEMORY_MAX \"500M\", \"1G\" in bytes; \"500\", \"1.5G\" refused (ERROR 053)",
+     t_conf_memory_size),
     ("site.conf: a link to nothing is an error, not the neutral values", t_site_dangling),
     ("records: a line cut mid-write is skipped and named", t_cut_line),
     ("records: a .gz and a plain file of one span read as one", t_gz_plain),
@@ -4279,6 +4735,15 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: a path argument's volume by whole components; no path: the working directory's", t_volume),
     ("collect: a sleeping process is counted in its state, no waiter", t_sleeping),
     ("collect: root only, one at a time, NAMER_USER, its one line", t_collect_root),
+    ("fseventsd: at 33 GB with swap 19.3 GB it is restarted, before and after recorded; at 7 MB nothing",
+     t_fsev_real_case),
+    ("fseventsd: TERM ignored -- KILL; ended by neither -- recorded as still running", t_fsev_kill),
+    ("fseventsd: grown again within FSEVENTSD_RESTART_PAUSE -- one mail, no restart until it is over", t_fsev_pause),
+    ("fseventsd: an interrupted restart counts for the pause; an unreadable record of them restarts nothing",
+     t_fsev_interrupted),
+    ("fseventsd: no FSEVENTSD_MEMORY_MAX -- never restarted; another program of that name left alone", t_fsev_off),
+    ("fseventsd: the signal goes to that very process alone, and its end is waited for", t_fsev_end_real),
+    ("--test-mail: one mail through WARN_COMMAND; refused, unset or as root: an error", t_test_mail),
     ("namer add: twice changes nothing; another spacing is the same line", t_namer_add),
     ("namer add as root with no SUDO_USER: registered, run as MY_USER", t_namer_add_no_sudo),
     ("namer: NAMERS listed for the user, an add seen at once", t_namer_list),
