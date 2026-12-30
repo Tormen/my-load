@@ -839,7 +839,7 @@ class MacSource:
                                stdin=subprocess.DEVNULL, timeout=LSMP_TO)
         except (OSError, subprocess.TimeoutExpired) as e:
             return [f"not read: {e}"]
-        return full_ports_of(p.stdout) if p.returncode == 0 else [f"not read: lsmp rc {p.returncode}"]
+        return full_ports_read(p.returncode, p.stdout)
 
     def end(self, p: Proc, sig: signal.Signals, wait: float) -> bool:
         def seen() -> Literal["runs", "gone", "unknown"]:
@@ -1387,6 +1387,11 @@ def full_ports_of(text: str) -> list[str]:
                 senders.insert(0, senders.pop())
     flush()
     return sorted(got, key=lambda x: "fseventsd" not in x.partition(" <- ")[2])[:FULL_PORTS_MAX]
+
+
+def full_ports_read(rc: int, text: str) -> list[str]:
+    """What `lsmp -a` told: a process that ended under it makes it complain, the others' listing still counts."""
+    return full_ports_of(text) if "\nProcess (" in f"\n{text}" else [f"not read: lsmp rc {rc}, no process listed"]
 
 
 @dataclass(frozen=True)
@@ -4355,19 +4360,30 @@ def t_conf_memory_size(t: T) -> None:
 
 FSEVENTSD: Final = ("/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/"
                     "Versions/A/Support/fseventsd")
-# an `lsmp -a` of three processes: launchd's queue is empty; the listener's is full and fseventsd sends to it;
-# the other full one has another sender
+# `lsmp -a` as root on macOS 27: its real lines, cut to three processes; the last two's queues set to full
 LSMP_A: Final = """\
+Ignoring failure of mach_port_space_info() for task 330499 for '-all'
+Process (0) : kernel_task
+  name      ipc-object    rights     flags   boost  reqs  recv  send sonce oref  qlimit  msgcount  context            identifier  type
+---------   ----------  ----------  -------- -----  ---- ----- ----- ----- ----  ------  --------  ------------------ ----------- ------------
+
+total     = 0
+SEND      = 0
+
 Process (1) : launchd
-  name      ipc-object    rights     flags   boost  reqs  recv  send sonce oref  qlimit  msgcount  context             identifier  type
-0x00000507  0x1a2b3c01  recv        --------     0  ---      1           N     5         0  0x0000000000000000
+  name      ipc-object    rights     flags   boost  reqs  recv  send sonce oref  qlimit  msgcount  context            identifier  type
+---------   ----------  ----------  -------- -----  ---- ----- ----- ----- ----  ------  --------  ------------------ ----------- ------------
+0x00000203  0xeb72621f  send        --------        ---            3                                                  0x00000000  TASK-CONTROL SELF (1) launchd
+0x00000303  0x5c4ad250  recv        --------     0  ---      1               N        5         0  0x0000000000000000 
+0x000011eb  0x5f691ab2  send-once   --------        ---                     ->        1         0  0x0000000000000000 0x00006efb  (196) runningboardd
+0x00001e03  0xf7ac89ef  recv,send   ---GS---     0  ---      1   164  1550   Y      128         0  0x0000000000000000 
 Process (900) : usernoted
-0x00002e03  0x1a2b3c02  recv        --------     0  ---      1           N     6         6  0x0000000000000000
-                  +     send        --------        ---            1         <-                        0x00001303  (17737) NotificationsSettings
+0x00002e03  0x2b1b86d4  recv,send   --TGSI--     0  ---      1     1         Y        6         6  0x0000000000000000 
+                  +     send        --------        ---            5         <-                                       0x00008e13  (17737) NotificationsSettings
 Process (4242) : listener
-0x00003903  0x1a2b3c03  recv        --------     0  ---      1           Y     5         5  0x0000000000000000
-                  +     send        --------        ---            1         <-                        0x00001303  (190) WindowServer
-                  +     send        --------        ---            1         <-                        0x00001304  (312) fseventsd
+0x00003903  0x5c4ad251  recv        --------     0  ---      1         873   N        5         5  0x0000000000000000 
+                  +     send        --------        ---            1         <-                                       0x00001303  (190) WindowServer
+                  +     send        --------        ---            1         <-                                       0x00001304  (312) fseventsd
 """
 FSEV_FULL: Final = ["5/5 (4242) : listener 0x00003903 <- (312) fseventsd, (190) WindowServer",
                     "6/6 (900) : usernoted 0x00002e03 <- (17737) NotificationsSettings"]
@@ -4419,6 +4435,13 @@ def t_fsev_real_case(t: T) -> None:
     t.is_("7 MB: nothing happens", (rc, e, len(signals_sent(t)), len(restarts_kept(t))), (0, "", 1, 1))
     _, o, _ = t.run("22:00-22:02", plant=f"now={t0 + 120}")
     t.has("the view of that time names the restart", o, said)
+
+
+def t_fsev_lsmp_rc(t: T) -> None:
+    t.is_("ADVERSARIAL: lsmp ends with an error over one process: the queues it did list are kept",
+          full_ports_read(1, LSMP_A), FSEV_FULL)
+    t.is_("lsmp lists no process: said with its rc, never as \"no full queue\"",
+          full_ports_read(5, ""), ["not read: lsmp rc 5, no process listed"])
 
 
 def t_fsev_kill(t: T) -> None:
@@ -4737,6 +4760,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: root only, one at a time, NAMER_USER, its one line", t_collect_root),
     ("fseventsd: at 33 GB with swap 19.3 GB it is restarted, before and after recorded; at 7 MB nothing",
      t_fsev_real_case),
+    ("fseventsd: the full message queues lsmp lists are kept though it ends with an error", t_fsev_lsmp_rc),
     ("fseventsd: TERM ignored -- KILL; ended by neither -- recorded as still running", t_fsev_kill),
     ("fseventsd: grown again within FSEVENTSD_RESTART_PAUSE -- one mail, no restart until it is over", t_fsev_pause),
     ("fseventsd: an interrupted restart counts for the pause; an unreadable record of them restarts nothing",
