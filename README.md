@@ -145,7 +145,10 @@ fseventsd restarted 2026-12-30 22:00: 33.0 G, swap 19.3 GB -> 7 M, swap 3.7 GB (
 
 On the Mac to watch, as root: `my-load --install` -- the collector's LaunchDaemon (`my-load.collect`, every
 `EVERY`; `EVERY = 0` removes it), the records' folder and the tickets' folder `<records>/run` (mode 1777, like /tmp:
-every user's `run` puts its ticket there, and can remove only its own); a second run changes nothing. my-load
+every user's `run` puts its ticket there, and can remove only its own); a second run changes nothing. The collector
+serialises on `<records>/collect.lock` with a kernel `flock`, so a collector killed mid-run releases its lock at
+once and the next minute's run takes over without waiting; every line the collector writes to
+`LOG_BASE_DIR/my-load/collect.log` carries a local `YYYY-MM-DD HH:MM:SS` timestamp. my-load
 needs only the owner's, the group's and the sticky bits: a site that closes its data tree to others (the house's
 my-fix-permissions: `chmod o-rwx /var/lib/mine -R`, which leaves `run` 1770) keeps that, and `--install` leaves it. The job runs the collector
 through my-fda's launcher `my-fda-my-load` (created when there is none): without Full Disk Access macOS refuses the

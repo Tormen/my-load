@@ -94,6 +94,7 @@ PHASE = ["starting"]
 class Out:
     vrb: bool = False
     dbg: bool = False
+    stamp: bool = False
 
 
 OUT = Out()
@@ -103,13 +104,17 @@ def out(line: str) -> None:
     sys.stdout.write(line + "\n")
 
 
+def stamp() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S ", time.localtime(now_s())) if OUT.stamp else ""
+
+
 def dbg(line: str) -> None:
     if OUT.dbg:
-        sys.stderr.write(f" ~~~ {line}\n")
+        sys.stderr.write(f"{stamp()} ~~~ {line}\n")
 
 
 def warn(line: str) -> None:
-    sys.stderr.write(f"{NAME}: {line}\n")
+    sys.stderr.write(f"{stamp()}{NAME}: {line}\n")
 
 
 def run(cmd: Sequence[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -1007,8 +1012,19 @@ def run_as_namer_user(cmd: str, text: str, c: Conf, timeout: float) -> tuple[int
     try:
         o, e = p.communicate(text, timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        if p.stdin is not None:
+            with contextlib.suppress(OSError):
+                p.stdin.close()
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for s in (p.stdout, p.stderr):
+                if s is not None:
+                    with contextlib.suppress(OSError):
+                        s.close()
+            p.wait()
         return f"over {dur_word(timeout)}: killed"
     return p.returncode, o, e
 
@@ -1349,7 +1365,7 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
 LSMP_TO: Final = 60.0                       # s for the list of full message queues
 TERM_TO: Final = 30.0                       # s it gets to end on TERM, then KILL
 KILL_TO: Final = 10.0
-AGAIN_TO: Final = 20.0                      # s for launchd to start the new one; all four under collect.lock's 300 s
+AGAIN_TO: Final = 20.0                      # s for launchd to start the new one
 WARN_TO: Final = 60.0                       # s WARN_COMMAND may take
 FULL_PORTS_MAX: Final = 200
 RESTARTS_KEPT: Final = 50
@@ -1533,23 +1549,57 @@ def needs_root(cmd: str) -> None:
         err("017", f"needs root -- rerun under sudo: sudo {cmd}")
 
 
+@contextlib.contextmanager
+def collect_lock(path: str) -> Generator[bool]:
+    """Exclusive non-blocking flock on PATH (never unlinked, so no unlink race). Yields True when
+    held, False when another live collector holds it (printing who). When the previous collector
+    died without finishing, the kernel has already released its flock while its pid and time remain
+    in PATH -- logged once and taken over immediately."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+
+    def holder(raw: str) -> tuple[str, float]:
+        parts = raw.split()
+        pid_s = parts[0] if parts else ""
+        try:
+            since = float(parts[1])
+        except (ValueError, IndexError):
+            since = os.fstat(fd).st_mtime
+        return pid_s, max(0.0, now_s() - since)
+
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pid_s, age = holder(os.pread(fd, 128, 0).decode(errors="replace").strip())
+            who = f"pid {pid_s}, " if pid_s else ""
+            out(f" >>> load: another collector runs ({who}its lock {age:.0f} s old) -- this one ends")
+            yield False
+            return
+        left = os.pread(fd, 128, 0).decode(errors="replace").strip()
+        if left:
+            pid_s, age = holder(left)
+            who = f"pid {pid_s}" if pid_s else "a collector"
+            warn(f"{path}: left {age:.0f} s ago by {who} that did not end -- taken over")
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()} {now_s():.3f}\n".encode(), 0)
+        try:
+            yield True
+        finally:
+            os.ftruncate(fd, 0)
+    finally:
+        os.close(fd)
+
+
 def cmd_collect(c: Conf) -> int:
     """One look, appended to today's records, under the lock <records>/collect.lock."""
     needs_root(f"{NAME} collect")
     if c.namers or c.warn_command:
         needs_namer_user(c)
     os.makedirs(c.records, mode=0o755, exist_ok=True)
-    lock = os.path.join(c.records, "collect.lock")
-    try:
-        os.mkdir(lock)
-    except FileExistsError:
-        age = time.time() - os.path.getmtime(lock)
-        if age < max(300, 5 * c.every):
-            out(f" >>> load: another collector runs (its lock {age:.0f} s old) -- this one ends")
-            return 0
-        warn(f"{lock}: left {age:.0f} s ago by a collector that did not end -- taken over")
     t0 = time.monotonic()
-    try:
+    with collect_lock(os.path.join(c.records, "collect.lock")) as held:
+        if not held:
+            return 0
         PHASE[0] = "looking"
         state_path = os.path.join(c.records, "last.json")
         src = source()
@@ -1564,8 +1614,6 @@ def cmd_collect(c: Conf) -> int:
             measured_write(os.path.join(c.records, "measured.json"), measured(look, tickets(d, rec.cores)))
         PHASE[0] = "checking fseventsd"
         fseventsd_check(src, c, look.fseventsd, rec.swap)
-    finally:
-        os.rmdir(lock)
     for path in rec.refused:
         warn(f"{path}: listing refused by macOS -- its time is not recorded")
     failed = [f"namer '{cmd}': {how}" for cmd, how in rec.namers if not how.startswith("named")]
@@ -1966,6 +2014,7 @@ def untracked(why: str, exe: str, argv: list[str]) -> NoReturn:
 def become(exe: str, argv: list[str]) -> NoReturn:
     """Replaces this process with COMMAND: its pid stays the ticket's, its rc is COMMAND's."""
     PHASE[0] = f"starting {argv[0]}"
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     try:
         os.execv(exe, argv)
     except OSError as e:
@@ -2957,18 +3006,27 @@ def internal_error(log_root: str) -> int:
         where = f"the trace is in {path}"
     except OSError:
         where = "the trace could not be written"
-    sys.stderr.write(f"ERROR 030: internal error while {PHASE[0]}: {type(e).__name__}: {e} -- {where}\n")
+    sys.stderr.write(f"{stamp()}ERROR 030: internal error while {PHASE[0]}: {type(e).__name__}: {e} -- {where}\n")
     return 1
 
 
 def main(argv: Sequence[str], log_root: str = "") -> int:
     try:
-        return _main(list(argv))
+        rc = _main(list(argv))
+        sys.stdout.flush()
+        return rc
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+        return 141
     except Err as e:
-        sys.stderr.write(f"ERROR {e.code}: {e.msg}\n")
+        sys.stderr.write(f"{stamp()}ERROR {e.code}: {e.msg}\n")
         return e.exit_code
     except KeyboardInterrupt:
-        sys.stderr.write(f"{NAME}: interrupted (Ctrl-C) while {PHASE[0]} -- what was done before stays, "
+        sys.stderr.write(f"{stamp()}{NAME}: interrupted (Ctrl-C) while {PHASE[0]} -- what was done before stays, "
                          f"nothing is half-written; run it again to go on\n")
         return 130
     except Exception:
@@ -2979,8 +3037,7 @@ VERBS: Final = ("explain", "last", "budget", "run", "collect", "namer")
 
 
 def _main(args: list[str]) -> int:
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    OUT.vrb = OUT.dbg = False
+    OUT.vrb = OUT.dbg = OUT.stamp = False
     PHASE[0] = "reading the arguments"
     rest: list[str] = []
     for i, a in enumerate(args):
@@ -2994,6 +3051,7 @@ def _main(args: list[str]) -> int:
         else:
             rest.append(a)
     verb, vargs = (rest[0], rest[1:]) if rest and (rest[0] in VERBS or rest[0].startswith("-")) else ("", rest)
+    OUT.stamp = verb == "collect"
     if verb in ("-h", "--help"):
         sys.stdout.write(USAGE)
         return 0
@@ -3381,7 +3439,7 @@ def t_keep(t: T) -> None:
     rc, _, _ = t.collect("a", at("2026-12-07", "00:01"), [ps_row(10, 1, "x")])
     t.is_("KEEP 2d at the day's first record: the third day removed, the second gzipped, today's plain",
           (rc, sorted(os.listdir(t.records()))),
-          (0, ["2026-12-06.jsonl.gz", "2026-12-07.jsonl", "last.json", "notes.txt"]))
+          (0, ["2026-12-06.jsonl.gz", "2026-12-07.jsonl", "collect.lock", "last.json", "notes.txt"]))
     t.has("ADVERSARIAL: a file that is no record (notes.txt) stays", " ".join(os.listdir(t.records())), "notes.txt")
 
 
@@ -3533,6 +3591,77 @@ def t_namer_hangs(t: T) -> None:
           (dict(r.namers).get(namer, "")[:7], f"namer '{namer}': over 1s" in e), ("over 1s", True))
 
 
+def t_namer_large_feed(t: T) -> None:
+    """The real case (ada, 12 gaps since 2026-12-22): ~700 processes (> 64 KB pipe buffer) fed to a namer
+    that times out or exits before draining stdin -- SIGPIPE must never kill the collector."""
+    big = [ps_row(100 + i, 1, f"/usr/bin/tool --arg={'x' * 120} {i}", cpu=0.0) for i in range(600)]
+    big_next = [{**p, "cpu": 3.0 if i == 0 else 0.0} for i, p in enumerate(big)]
+    hang = t.p("bin", "hang")
+    with open(hang, "w") as fh:
+        fh.write("#!/bin/dash\nsleep 30\n")
+    os.chmod(hang, 0o755)
+    t.conf(f'NAMERS="{hang}"\nNAMER_USER="{this_user()}"\nNAMER_TO="1s"\n')
+    t.collect("a", 1000.0, big)
+    rc, _, e = t.collect("b", 1060.0, big_next)
+    t.is_("ADVERSARIAL: > 64 KB feed to a hanging namer: collector survives (no SIGPIPE), records, warns",
+          (rc, len(t.stored()), f"namer '{hang}': over 1s: killed" in e), (0, 2, True))
+    t.is_("...stderr line carries a local YYYY-MM-DD HH:MM:SS timestamp",
+          bool(re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} my-load: ", e)), True)
+    early = t.p("bin", "early")
+    with open(early, "w") as fh:
+        fh.write("#!/bin/dash\necho boom >&2\nexit 1\n")
+    os.chmod(early, 0o755)
+    t.conf(f'NAMERS="{early}"\nNAMER_USER="{this_user()}"\nNAMER_TO="5s"\n')
+    rc, _, e = t.collect("c", 1120.0, big_next)
+    t.is_("ADVERSARIAL: > 64 KB feed to a namer that exits early without reading stdin: collector survives",
+          (rc, len(t.stored()), f"namer '{early}': rc 1: boom" in e), (0, 3, True))
+    # Piped view closed early still exits cleanly without ERROR 030 or BrokenPipeError noise.
+    p = t.proc(["--help"])
+    assert p.stdout is not None
+    p.stdout.close()
+    _, err_b = p.communicate()
+    t.is_("ADVERSARIAL: stdout closed early (e.g. my-load | head): clean exit, empty stderr",
+          (p.returncode, err_b.decode(errors="replace")), (141, ""))
+    # my-load run restores SIGPIPE to SIG_DFL for COMMAND (never inheriting Python's SIG_IGN).
+    rc, o, e = t.run("run", "x", "--", "/bin/dash", "-c", "trap")
+    t.is_("ADVERSARIAL: run restores SIGPIPE to SIG_DFL before execv", (rc, "PIPE" in o, e), (0, False, ""))
+
+
+def t_collect_dead_lock(t: T) -> None:
+    """The real case (ada, me I): a collector killed in mid-run leaves its lock; the next minute's run
+    takes over immediately (no 5-minute wait, gap <= 150 s) and timestamps every log line."""
+    t0 = at("2026-12-27", "20:47", 44)
+    t.collect("a", t0, [ps_row(10, 1, "x")])
+    ready = t.p("ready")
+    namer = t.p("bin", "waiter")
+    with open(namer, "w") as fh:
+        fh.write(f"#!/bin/dash\ntouch {shlex.quote(ready)}\nsleep 30\n")
+    os.chmod(namer, 0o755)
+    t.conf(f'NAMERS="{namer}"\nNAMER_USER="{this_user()}"\nNAMER_TO="30s"\n')
+    p = t.proc(["collect"], plant=f"root,now={t0 + 60},src={t.look('b', t0 + 60, [ps_row(10, 1, 'x', cpu=1.0)])}")
+    end = time.monotonic() + 10
+    while not os.path.exists(ready) and time.monotonic() < end:
+        time.sleep(0.05)
+    t.is_("the collector reached mid-run under its lock", os.path.exists(ready), True)
+    dead_pid = p.pid
+    p.kill()
+    p.wait()
+    t.conf()
+    rc, _, e = t.run("collect", plant=f"root,now={t0 + 120},src={t.look('c', t0 + 120, [ps_row(10, 1, 'x', cpu=2.0)])}")
+    recs = t.stored()
+    gap = recs[-1].t - recs[0].t if len(recs) >= 2 else 9999.0
+    t.is_("ADVERSARIAL: collector SIGKILL'd mid-run: next minute's run records immediately, gap <= 150 s",
+          (rc, len(recs), gap <= 150), (0, 2, True))
+    t.is_("...the takeover line names the local time and dead pid", e,
+          f"2026-12-27 20:49:44 my-load: {os.path.join(t.records(), 'collect.lock')}: "
+          f"left 60 s ago by pid {dead_pid} that did not end -- taken over\n")
+    rc2, _, e2 = t.run("collect", plant=f"root,now={t0 + 180},src={t.look('d', t0 + 180, [ps_row(10, 1, 'x', cpu=3.0)])}")
+    t.is_("...the run after a normal end has no takeover warning", (rc2, e2), (0, ""))
+    rc3, _, e3 = t.run("collect", plant=f"now={t0 + 240},src={t.look('e', t0 + 240, [])}")
+    t.is_("...and an error during collect also carries a local timestamp",
+          (rc3, e3.startswith("2026-12-27 20:51:44 ERROR 017: ")), (1, True))
+
+
 def t_namer_names(t: T) -> None:
     namer = t.p("bin", "namer")
     with open(namer, "w") as fh:
@@ -3598,11 +3727,17 @@ def t_collect_root(t: T) -> None:
     rc, _, e = t.run("collect", plant=f"src={t.look('a', 1000.0, [])}")
     t.is_("collect not as root: the house line, rc 1",
           (rc, "needs root -- rerun under sudo: sudo my-load collect" in e), (1, True))
-    os.makedirs(os.path.join(t.records(), "collect.lock"))
-    rc, o, _ = t.collect("b", 1000.0, [])
+    os.makedirs(t.records(), exist_ok=True)
+    lock_fd = os.open(os.path.join(t.records(), "collect.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.pwrite(lock_fd, f"{os.getpid()} {time.time():.3f}\n".encode(), 0)
+        rc, o, _ = t.collect("b", 1000.0, [])
+    finally:
+        os.ftruncate(lock_fd, 0)
+        os.close(lock_fd)
     t.is_("a second collector while one runs: one line, rc 0, nothing recorded",
-          (rc, "another collector runs" in o, t.stored()), (0, True, list[LoadRecord]()))
-    os.rmdir(os.path.join(t.records(), "collect.lock"))
+          (rc, "another collector runs" in o and f"pid {os.getpid()}" in o, t.stored()), (0, True, list[LoadRecord]()))
     t.conf('NAMERS="my-ai load-whats"\n')
     t.site(MY_USER="")
     rc, _, e = t.collect("c", 1000.0, [])
@@ -4752,6 +4887,9 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("collect: a reused pid -- the old one's CPU is not subtracted from the new", t_pid_reused),
     ("collect: an older process absent from the last look is not charged its lifetime", t_unseen_old),
     ("collect: a namer that hangs -- the record is written within NAMER_TO and says so", t_namer_hangs),
+    ("collect: > 64 KB feed to a hanging or early-exiting namer never kills collect with SIGPIPE", t_namer_large_feed),
+    ("collect: a collector killed mid-run -- the next minute takes over immediately, timestamps on log lines",
+     t_collect_dead_lock),
     ("collect: the namers name, the first wins, the rest by program and user", t_namer_names),
     ("collect: not seen is busy less charged, 0 when charged is more", t_not_seen),
     ("collect: the whats under 1% of a core are summed into the rest; the ranking lists it last", t_rest),
