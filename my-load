@@ -1276,6 +1276,12 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         # the machine did no more than its busy time; what is over it is the moment between reading the
         # processes and the ticks, or macOS counting an ended child twice (a parent that ignores SIGCHLD)
         rise = {pid: secs * busy / charged for pid, secs in rise.items()}
+    disk_io: dict[str, tuple[int, int]] = {}
+    for d in sorted(set(mount_disk.values()) - {""}):
+        if d in totals:
+            old_d = prev.disks.get(d, totals[d])
+            disk_io[d] = (max(0, totals[d][0] - old_d[0]), max(0, totals[d][1] - old_d[1]))
+    moved = sum(r + w for r, w in disk_io.values())
     cpu: defaultdict[str, float] = defaultdict(float)
     io: dict[int, tuple[int, int]] = {}
     ucpu: defaultdict[str, float] = defaultdict(float)
@@ -1283,9 +1289,19 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         old = prev.procs.get(p.pid)
         cpu[names[p.pid].name] += rise[p.pid]
         ucpu[p.user] += rise[p.pid]
-        io[p.pid] = ((max(0, p.read - old.read), max(0, p.written - old.written))
-                     if old is not None and same_proc(p, old)
-                     else ((p.read, p.written) if p.start >= prev.t - START_SLACK else (0, 0)))
+        r_b, w_b = ((max(0, p.read - old.read), max(0, p.written - old.written))
+                    if old is not None and same_proc(p, old)
+                    else ((p.read, p.written) if p.start >= prev.t - START_SLACK else (0, 0)))
+        # Drop single-process counter underflows (~2^64) or figures above what the disks moved before
+        # summing, so one broken counter never dwarfs real processes.
+        lim = moved if disk_io else IO_BOGUS - 1
+        io[p.pid] = (0 if r_b > lim else r_b, 0 if w_b > lim else w_b)
+    if disk_io:
+        tot_r = sum(r for r, _ in io.values())
+        tot_w = sum(w for _, w in io.values())
+        if tot_r > moved or tot_w > moved:
+            io = {pid: (r * moved // tot_r if tot_r > moved else r,
+                        w * moved // tot_w if tot_w > moved else w) for pid, (r, w) in io.items()}
 
     def parent_cmd(p: Proc) -> str:
         q = by_pid.get(p.ppid)
@@ -1302,6 +1318,17 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
         if d and sum(io[p.pid]):
             # an approximation: a process's bytes go to its volume's disk, wherever they really went
             by_disk.setdefault(d, Counter())[names[p.pid].name] += sum(io[p.pid])
+    for d, cnt in by_disk.items():
+        if d in disk_io:
+            d_lim = disk_io[d][0] + disk_io[d][1]
+            d_tot = sum(cnt.values())
+            if d_tot > d_lim:
+                for name in list(cnt):
+                    v_scaled = cnt[name] * d_lim // d_tot
+                    if v_scaled > 0:
+                        cnt[name] = v_scaled
+                    else:
+                        del cnt[name]
     rows_w: list[WhatRow] = []
     for name, ps_ in groups.items():
         command = commonest(p.command[:COMMAND_MAX] for p in ps_)
@@ -1341,13 +1368,9 @@ def load_look(src: LoadSource, c: Conf, prev: LoadState | None) -> Look:
     for p in rows:
         users.setdefault(p.user, []).append(p)
     disks: list[Disk] = []
-    for d in sorted(set(mount_disk.values()) - {""}):
-        if d not in totals:
-            continue
-        old = prev.disks.get(d, totals[d])
+    for d, (dr, dw) in disk_io.items():
         label = ",".join(os.path.basename(mp) or "/" for mp, dd in mount_disk.items() if dd == d)
-        disks.append(Disk(d, label, max(0, totals[d][0] - old[0]), max(0, totals[d][1] - old[1]),
-                          tuple(by_disk.get(d, Counter[str]()).most_common(3))))
+        disks.append(Disk(d, label, dr, dw, tuple(by_disk.get(d, Counter[str]()).most_common(3))))
     listings, refused = finish()
     rec = LoadRecord(
         t, round(span, 2), load, cores, round(busy, 2), level, round(swap, 2), tuple(sorted(listings.items())),
@@ -2345,12 +2368,32 @@ def share_of(w: WhatRow, r: LoadRecord) -> float:
     return w.cpu / (r.span * r.cores) if r.span > 0 and r.cores > 0 else 0.0
 
 
+IO_BOGUS: Final = 1 << 62                   # ~4.6 EB: signed uint64 underflow near 2^64
+
+
 def cpu_over_busy(r: LoadRecord) -> bool:
     """True when R's whats charge more CPU than the machine was busy (beyond per-row rounding):
     its CPU attribution cannot be trusted (e.g. records written before 0.12)."""
     if r.span <= 0:
         return False
     return sum(w.cpu for w in r.whats if w.name != NOT_SEEN) > r.busy + 0.01 + 0.001 * len(r.whats)
+
+
+def disk_over_moved(r: LoadRecord) -> bool:
+    """True when R holds a byte count larger than what the disks moved in that minute (or an
+    impossible >= 2^62 byte count when no disk totals were recorded), e.g. a uint64 underflow."""
+    if r.span <= 0:
+        return False
+    if r.disks:
+        moved = sum(d.read + d.written for d in r.disks)
+        if any(w.read > moved or w.written > moved for w in r.whats):
+            return True
+        return any(b > moved for d in r.disks for _, b in d.by)
+    return any(w.read >= IO_BOGUS or w.written >= IO_BOGUS for w in r.whats)
+
+
+def untrusted(r: LoadRecord) -> bool:
+    return cpu_over_busy(r) or disk_over_moved(r)
 
 
 def what_load(w: WhatRow, r: LoadRecord) -> float:
@@ -2574,7 +2617,7 @@ def timeline(records: list[LoadRecord], span: Span, what: str, verbose: bool, ev
         machine = sum(r.span * r.cores for r in rs)
         busy = pct(sum(r.busy for r in rs) / machine) if machine else "-"
         row = f"{time.strftime(fmt, time.localtime(k * size - time.localtime(rs[0].t).tm_gmtoff)):<{lw}}  {load:>{13 if many else 5}}  {busy:>4}  {max(st(r, 'U') for r in rs):>4}"
-        sound = [r for r in rs if not cpu_over_busy(r)]
+        sound = [r for r in rs if not untrusted(r)]
         smach = sum(r.span * r.cores for r in sound)
         if what:
             mine = [(w, r) for r in sound for w in r.whats if matches(w.name, what)]
@@ -2605,14 +2648,14 @@ def since(name: str, records: list[LoadRecord], earlier: Callable[[float], list[
     before the span (EARLIER: the records before a time) while the run lasts."""
     def above(r: LoadRecord) -> bool:
         return any(w.name == name and share_of(w, r) > 0.01 for w in r.whats)
-    last = next((i for i in range(len(records) - 1, -1, -1) if not cpu_over_busy(records[i]) and above(records[i])), -1)
+    last = next((i for i in range(len(records) - 1, -1, -1) if not untrusted(records[i]) and above(records[i])), -1)
     if last < 0:
         return None
     t = records[last].t
     chunk = records[:last]
     while True:
         for r in reversed(chunk):
-            if cpu_over_busy(r):
+            if untrusted(r):
                 continue
             if not above(r):
                 return t
@@ -2634,11 +2677,19 @@ class Rank:
 
 def ranking(records: list[LoadRecord], what: str, verbose: bool, earlier: Callable[[float], list[LoadRecord]],
             width: int) -> list[str]:
-    sound = [r for r in records if not cpu_over_busy(r)]
-    bad = len(records) - len(sound)
+    sound = [r for r in records if not untrusted(r)]
+    n_cpu = sum(cpu_over_busy(r) for r in records)
+    n_disk = sum(not cpu_over_busy(r) and disk_over_moved(r) for r in records)
+    bad = n_cpu + n_disk
     unit = "record" if len(records) == 1 else "records"
+    if n_cpu and n_disk:
+        why = f"{n_cpu} charged more CPU than the machine was busy, {n_disk} more disk bytes than the disks moved"
+    elif n_disk:
+        why = "charged more disk bytes than the disks moved"
+    else:
+        why = "charged more CPU than the machine was busy"
     if not sound:
-        return [f"no record ranked: {bad} of {len(records)} {unit} charged more CPU than the machine was busy"] if bad else []
+        return [f"no record ranked: {bad} of {len(records)} {unit} {why}"] if bad else []
     machine = sum(r.span * r.cores for r in sound)
     ranks: dict[str, Rank] = {}
     for r in sound:
@@ -2651,7 +2702,7 @@ def ranking(records: list[LoadRecord], what: str, verbose: bool, earlier: Callab
             k.disk += w.read + w.written
             if share_of(w, r) > k.peak:
                 k.peak, k.peak_t = share_of(w, r), r.t
-    note = [f"{bad} of {len(records)} {unit} left out of the ranking: charged more CPU than the machine was busy"] if bad else []
+    note = [f"{bad} of {len(records)} {unit} left out of the ranking: {why}"] if bad else []
     if not ranks:
         return ([f"no what's name holds '{what}' in this span"] if what else []) + note
     end_day = time.localtime(sound[-1].t)[:3]
@@ -2676,9 +2727,11 @@ def disks_block(records: list[LoadRecord]) -> list[str]:
     secs = sum(r.span for r in records)
     acc: dict[str, tuple[str, int, int, Counter[str]]] = {}
     for r in records:
+        bad_io = disk_over_moved(r)
         for d in r.disks:
             label, rd, wr, by = acc.get(d.disk, (d.label, 0, 0, Counter[str]()))
-            by.update(dict(d.by))
+            if not bad_io:
+                by.update(dict(d.by))
             acc[d.disk] = (d.label or label, rd + d.read, wr + d.written, by)
     rows: list[str] = []
     for disk, (label, rd, wr, by) in sorted(acc.items(), key=lambda x: -(x[1][1] + x[1][2])):
@@ -3888,6 +3941,67 @@ def t_over_busy_view(t: T) -> None:
     t.is_("all minutes sound: no extra note printed", (rc3, "left out of the ranking" in o3), (0, False))
 
 
+def t_io_over_disk(t: T) -> None:
+    """The real case (ada, 2026-12-20 19:25): a single process's written counter underflowed near 2^64,
+    making 'the rest' report 18446744073.8 G and disk0's top 'log (root) 321930354739%'."""
+    wrap = (1 << 64) - 4096
+    d_base = {"disk0": [0, 0]}
+    d_next = {"disk0": [5_600_000_000, 120_000_000]}
+    d_third = {"disk0": [11_200_000_000, 240_000_000]}
+    mnt = [["/dev/disk0s1", "/"]]
+    dof = {"/": "disk0"}
+    t.collect("a", 1000.0, [ps_row(10, 1, "my-ai", cpu=0.0, read=0, written=0),
+                            ps_row(11, 1, "log", user="root", uid=0, cpu=0.0, written=4096)],
+              mounts=mnt, disk_of=dof, disks=d_base)
+    t.collect("b", 1060.0, [ps_row(10, 1, "my-ai", cpu=10.0, read=100_000_000, written=20_000_000),
+                            ps_row(11, 1, "log", user="root", uid=0, cpu=0.1, written=wrap),
+                            ps_row(12, 1, "newborn", start=1050.0, cpu=0.1, written=wrap)],
+              mounts=mnt, disk_of=dof, disks=d_next)
+    r = t.stored()[-1]
+    t.is_("ADVERSARIAL: collector drops ~2^64 underflow (both delta and newborn) without zeroing real I/O",
+          (getattr(what_in(r, REST), "written", None), getattr(what_in(r, "my-ai"), "read", None),
+           getattr(what_in(r, "my-ai"), "written", None), disk_over_moved(r)),
+          (0, 100_000_000, 20_000_000, False))
+    t.is_("...and disk0's top keeps my-ai, never ~2^64 log (root)",
+          [(n, b) for d in r.disks for n, b in d.by], [("my-ai", 120_000_000)])
+    t.collect("c", 1120.0, [ps_row(10, 1, "my-ai", cpu=20.0, read=4_100_000_000, written=20_000_000),
+                            ps_row(13, 1, "other", start=1070.0, cpu=10.0, read=4_000_000_000, written=0)],
+              mounts=mnt, disk_of=dof, disks=d_third)
+    r2 = t.stored()[-1]
+    moved2 = sum(d.read + d.written for d in r2.disks)
+    t.is_("ADVERSARIAL: two valid processes summing above what the disk moved are scaled to fit it",
+          (sum(w.read for w in r2.whats) <= moved2, disk_over_moved(r2)), (True, False))
+    # View on an existing 2026-12-20 record with ~2^64 written in 'the rest' and disk0.by.
+    day = "2026-12-20"
+    m = 60.0 * 18
+    bad_io = rec(at(day, "19:25", 10), 3.3, busy=0.13 * m,
+                 disks=(Disk("disk0", "/", 5_600_000_000, 120_000_000, (("log (root)", wrap),)),),
+                 whats=(wrow("my-ai", 74.0, "tool", read=100_000_000),
+                        wrow(REST, 7.0, "rest", written=wrap), wrow(NOT_SEEN, 9.0, "none")))
+    good = rec(at(day, "19:26", 10), 2.9, busy=0.17 * m,
+               disks=(Disk("disk0", "/", 6_000_000_000, 300_000_000, (("my-ai", 2_000_000_000),)),),
+               whats=(wrow("my-ai", 80.0, "tool", read=1_000_000_000),
+                      wrow(REST, 8.0, "rest", written=45_000_000), wrow(NOT_SEEN, 10.0, "none")))
+    bad_cpu = rec(at(day, "19:27", 10), 20.0, busy=0.5 * m,
+                  disks=(Disk("disk0", "/", 1_000_000_000, 100_000_000, ()),),
+                  whats=(wrow("my-ai", 7800.0, "tool"), wrow(NOT_SEEN, 0.0, "none")))
+    now = f"now={at(day, '20:00')}"
+    t.put([bad_io, good])
+    rc, o, _ = t.run(day, "19:25-19:26", plant=now)
+    rank = section(o, "what ")
+    t.is_("ADVERSARIAL (ada 2026-12-20 19:25): ~2^64 minute left out of ranking and disk top, and named",
+          (rc, "18446744" in o, "log (root)" in o, "45 M" in "\n".join(rank), rank[-1]),
+          (0, False, False, True, "1 of 2 records left out of the ranking: charged more disk bytes than the disks moved"))
+    rc2, o2, _ = t.run(day, "19:25-19:25", plant=now)
+    t.is_("ADVERSARIAL: only the ~2^64 record: none ranked, said honestly",
+          (rc2, "no record ranked: 1 of 1 record charged more disk bytes than the disks moved" in o2), (0, True))
+    t.put([bad_io, good, bad_cpu])
+    rc3, o3, _ = t.run(day, "19:25-19:27", plant=now)
+    t.has("...span with both over-CPU and over-disk records counts both", o3,
+          "2 of 3 records left out of the ranking: 1 charged more CPU than the machine was busy, "
+          "1 more disk bytes than the disks moved")
+
+
 def t_view_no_ps(t: T) -> None:
     stub = t.p("bin", "ps")
     with open(stub, "w") as fh:
@@ -4913,6 +5027,8 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("view: a minute recorded twice -- the header's count is the last line's", t_view_twice),
     ("view: since before the span, and after a break", t_since),
     ("view: records charging more CPU than busy (ada 18:07) are left out of the ranking and named", t_over_busy_view),
+    ("collect & view: byte counts over what the disks moved (~2^64, ada Dec 20) are dropped and left out of the ranking",
+     t_io_over_disk),
     ("view: prints where ps fails -- it starts no ps", t_view_no_ps),
     ("view: the storm -- now names who started 300 ps", t_storm),
     ("view: the default is now and 24 hourly rows; 1h is 30 rows", t_default),

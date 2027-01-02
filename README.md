@@ -39,8 +39,10 @@ running before the last look yet absent from it counts 0 for that minute (never 
 measured above the busy time (`collect`'s line says both: `busy 50% (charged 120 of 60 CPU-s)`) is scaled down
 to it. What the collector could not charge to anyone -- a process whose
 parent ended with it between two looks -- is the row `not seen`: the machine's busy time less everything charged.
-A record on disk whose whats charge more CPU than the machine was busy (e.g. written before 0.12) is left out of
-the ranking and the timeline's CPU column, and counted in a line under the ranking.
+A record on disk whose whats charge more CPU than the machine was busy (e.g. written before 0.12) or more disk
+bytes than the disks moved (e.g. a counter underflow near 2^64) is left out of the ranking and the timeline's CPU
+and disk columns, and counted in a line under the ranking; the collector drops per-process byte counts above what
+the disks moved and bounds sums to the disks' totals so no new record carries one.
 A minute's whats under 1% of a core, none of their processes in disk wait, are summed into the row `the rest`
 (about 580 of 600 on a quiet minute); the ranking lists both sums last, with no `since`. A namer that failed or took over `NAMER_TO` is said in that minute's row; its processes are then named by program
 and user.
