@@ -685,6 +685,7 @@ class LoadSource(Protocol):
     def threads(self) -> dict[str, int]: ...               # threads per state
     def full_ports(self) -> list[str]: ...                 # each full message queue, as full_ports_of says it
     def end(self, p: Proc, sig: signal.Signals, wait: float) -> bool: ...  # SIG to P; True: gone within WAIT s
+    def reload_watches(self) -> tuple[list[str], list[str]]: ...  # (reloaded, left_alone) watching daemons
 
 
 _LIB: list[ctypes.CDLL] = []
@@ -862,6 +863,9 @@ class MacSource:
             time.sleep(0.5)
         return True
 
+    def reload_watches(self) -> tuple[list[str], list[str]]:
+        return reload_watch_daemons(launchd_dir)
+
 
 class FileSource:
     """A look read from a JSON file: the tests' machine."""
@@ -929,6 +933,9 @@ class FileSource:
             return False
         self.d.update(jo(self.d["after"]))
         return True
+
+    def reload_watches(self) -> tuple[list[str], list[str]]:
+        return reload_watch_daemons(launchd_dir) if self.d.get("reload_watches") else ([], [])
 
 
 def source() -> LoadSource:
@@ -1447,6 +1454,8 @@ class Restart:
     mem_after: int = 0
     swap_after: float = 0.0
     warned: bool = False                    # it grew again within the pause, and that was told
+    reloaded: tuple[str, ...] = ()          # loaded, idle watching daemons reloaded after the restart
+    watches_left: tuple[str, ...] = ()      # other loaded watching daemons left alone (with reason)
 
 
 def restarts_path(c: Conf) -> str:
@@ -1461,12 +1470,87 @@ def restarts_read(c: Conf) -> list[Restart]:
         with open(path) as fh:
             return [Restart(jf(x["t"]), ji(x["pid"]), ji(x["mem"]), jf(x["swap"]),
                             tuple(js(p) for p in jl(x["full_ports"])), js(x["ended"]), ji(x["pid_after"]),
-                            ji(x["mem_after"]), jf(x["swap_after"]), x["warned"] is True)
+                            ji(x["mem_after"]), jf(x["swap_after"]), x["warned"] is True,
+                            tuple(js(p) for p in jl(x["reloaded"])), tuple(js(p) for p in jl(x["watches_left"])))
                     for x in map(jo, jl(json.load(fh)))]
     except FileNotFoundError:
         return []
     except (OSError, ValueError, KeyError, TypeError) as e:
         err("054", f"{path} not read ({e}) -- it holds when fseventsd was last restarted; put it right or remove it")
+
+
+def loaded_system_pids() -> dict[str, int] | None:
+    """Loaded system LaunchDaemons from `launchctl print system`: label -> pid (0: idle); None on error."""
+    p = run(["launchctl", "print", "system"])
+    if p.returncode != 0:
+        warn(f"watch reload skipped: launchctl print system failed [rc {p.returncode}]: {p.stderr.strip() or 'no message'}")
+        return None
+    got: dict[str, int] = {}
+    inside = False
+    for line in p.stdout.splitlines():
+        if line.rstrip() == "\tservices = {":
+            inside = True
+            continue
+        if inside and line.rstrip() == "\t}":
+            break
+        if inside:
+            f = line.split()
+            if len(f) >= 3 and f[0].isdigit():
+                got[f[2]] = int(f[0])
+    return got
+
+
+def reload_watch_daemons(folder: str) -> tuple[list[str], list[str]]:
+    """After fseventsd restarts, reload every loaded, idle LaunchDaemon in FOLDER with WatchPaths or
+    QueueDirectories and neither RunAtLoad nor KeepAlive (bootout + bootstrap re-arms its watch).
+    Running, RunAtLoad, KeepAlive or failed ones are left alone and returned in the second list."""
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".plist"))
+    except OSError:
+        return [], []
+    watching: list[tuple[str, str, str]] = []
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            with open(path, "rb") as fh:
+                pl = jo(plistlib.load(fh))
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        label = pl.get("Label")
+        if not isinstance(label, str) or not label:
+            continue
+        if not (pl.get("WatchPaths") or pl.get("QueueDirectories")):
+            continue
+        why = "KeepAlive" if pl.get("KeepAlive") else ("RunAtLoad" if pl.get("RunAtLoad") else "")
+        watching.append((label, path, why))
+    if not watching:
+        return [], []
+    loaded = loaded_system_pids()
+    if loaded is None:
+        return [], [f"{label} (launchctl print failed)" for label, _, _ in watching]
+    reloaded: list[str] = []
+    left: list[str] = []
+    for label, path, why in watching:
+        if label not in loaded:
+            continue
+        if loaded[label] > 0:
+            left.append(f"{label} (running)")
+            continue
+        if why:
+            left.append(f"{label} ({why})")
+            continue
+        run(["launchctl", "bootout", f"system/{label}"])
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end and run(["launchctl", "print", f"system/{label}"]).returncode == 0:
+            time.sleep(0.2)
+        p = run(["launchctl", "bootstrap", "system", path])
+        if p.returncode == 0:
+            reloaded.append(label)
+        else:
+            msg = p.stderr.strip() or "no message"
+            warn(f"watch reload failed for {label} [rc {p.returncode}]: {msg}")
+            left.append(f"{label} (reload failed [rc {p.returncode}])")
+    return reloaded, left
 
 
 def restarts_write(c: Conf, all_: list[Restart]) -> None:
@@ -1516,10 +1600,18 @@ def fseventsd_check(src: LoadSource, c: Conf, p: Proc | None, swap: float) -> No
         new = fseventsd_in(src.procs())
         if new is None:
             time.sleep(poll_s)
+    reloaded, watches_left = src.reload_watches() if new is not None else ([], [])
     r = dataclasses.replace(r, ended=ended, pid_after=new.pid if new else 0, mem_after=new.mem if new else 0,
-                            swap_after=round(src.memory()[1], 2))
+                            swap_after=round(src.memory()[1], 2),
+                            reloaded=tuple(reloaded), watches_left=tuple(watches_left))
     restarts_write(c, [*done, r])
-    warn(f"{restart_said(r)} -- it held {over}; {len(r.full_ports)} full message queue(s) in {restarts_path(c)}")
+    tail = ""
+    if r.reloaded:
+        tail += f"; reloaded {len(r.reloaded)} watching daemon(s): {', '.join(r.reloaded)}"
+    if r.watches_left:
+        shown = f": {', '.join(r.watches_left)}" if len(r.watches_left) <= 3 else f" (listed in {restarts_path(c)})"
+        tail += f"; {len(r.watches_left)} watching daemon(s) left alone{shown}"
+    warn(f"{restart_said(r)} -- it held {over}; {len(r.full_ports)} full message queue(s) in {restarts_path(c)}{tail}")
 
 
 def warn_mail(c: Conf, subject: str, text: str) -> str:
@@ -4676,7 +4768,7 @@ def t_fsev_real_case(t: T) -> None:
     t.is_("...before and after recorded, the full queues with it, the one fseventsd sends to first",
           restarts_kept(t), [{"t": t0, "pid": 312, "mem": 33_000_000_000, "swap": 19.3, "full_ports": FSEV_FULL,
                               "ended": "TERM", "pid_after": 4711, "mem_after": 7_000_000, "swap_after": 3.7,
-                              "warned": False}])
+                              "warned": False, "reloaded": [], "watches_left": []}])
     said = ("fseventsd restarted 2026-12-30 22:00: 33.0 G, swap 19.3 GB -> 7 M, swap 3.7 GB (TERM, pid 312 -> 4711)")
     t.has("...and the log says it with its reason", e, f"{said} -- it held 33.0 G over FSEVENTSD_MEMORY_MAX 500M")
     t.is_("...the minute's record is stored too", [r.swap for r in t.stored()], [19.3])
@@ -4703,6 +4795,94 @@ def t_fsev_kill(t: T) -> None:
     t.is_("ADVERSARIAL: neither ends it: recorded as still running, never as restarted to 7 MB",
           [(r["ended"], r["pid_after"]) for r in restarts_kept(t)], [("still runs", 0)])
     t.has("...and said so", e, "it still runs (pid 312)")
+
+
+def t_fsev_reload_watches(t: T) -> None:
+    """The real case (ada, 2026-12-31): restarting fseventsd left eu.no-panic.folderAction_my-sudo-helper's
+    WatchPaths dead until bootout + bootstrap; my-load reloads loaded, idle non-RunAtLoad/KeepAlive
+    watching daemons and lists the rest."""
+    t.conf(FSEV_CONF)
+    ld = t.p("LD")
+    os.makedirs(ld)
+    def put_plist(label: str, body: dict[str, object]) -> None:
+        with open(os.path.join(ld, f"{label}.plist"), "wb") as fh:
+            plistlib.dump({"Label": label, "ProgramArguments": ["/usr/bin/true"], **body}, fh)
+    put_plist("eu.no-panic.folderAction_my-sudo-helper", {"WatchPaths": ["/var/lib/mine/my-sudo-helper/requests/my-ai"]})
+    put_plist("eu.no-panic.folderAction_my-dl", {"QueueDirectories": ["/tmp/dl"]})
+    put_plist("eu.no-panic.my-ai_py-my-ai", {"WatchPaths": ["/tmp/w1"], "RunAtLoad": True,
+                                              "KeepAlive": {"SuccessfulExit": False}})
+    put_plist("eu.no-panic.my-ai_publish", {"WatchPaths": ["/tmp/w2"], "RunAtLoad": True, "KeepAlive": False})
+    put_plist("eu.no-panic.busy-watcher", {"WatchPaths": ["/tmp/w3"]})
+    put_plist("eu.no-panic.unloaded-watcher", {"WatchPaths": ["/tmp/w4"]})
+    put_plist("eu.no-panic.broken-watcher", {"WatchPaths": ["/tmp/w5"]})
+    put_plist("my-load.collect", {"StartInterval": 60})
+    calls = t.p("lc.calls")
+    state_d = t.p("lc.state")
+    os.makedirs(state_d)
+    for lab, pid in (("eu.no-panic.folderAction_my-sudo-helper", 0), ("eu.no-panic.folderAction_my-dl", 0),
+                     ("eu.no-panic.my-ai_py-my-ai", 0), ("eu.no-panic.my-ai_publish", 0),
+                     ("eu.no-panic.busy-watcher", 999), ("eu.no-panic.broken-watcher", 0),
+                     ("my-load.collect", 0)):
+        with open(os.path.join(state_d, lab), "w") as fh:
+            fh.write(str(pid))
+    q_calls, q_state = shlex.quote(calls), shlex.quote(state_d)
+    with open(t.p("bin", "launchctl"), "w") as fh:
+        fh.write(f"""#!/bin/dash
+printf '%s\\n' "$*" >> {q_calls}
+case "$1:$2" in
+  print:system)
+    printf '\\tservices = {{\\n'
+    for f in {q_state}/*; do
+      [ -f "$f" ] || continue
+      printf '\\t\\t%s\\t0\\t%s\\n' "$(cat "$f")" "${{f##*/}}"
+    done
+    printf '\\t}}\\n'
+    exit 0 ;;
+  print:system/*)
+    [ -f {q_state}/"${{2#system/}}" ] ;;
+  bootout:system/*)
+    rm -f {q_state}/"${{2#system/}}" ;;
+  bootstrap:system)
+    case "$3" in *broken-watcher*) echo "bootstrap failed" >&2; exit 5 ;; esac
+    b="${{3##*/}}"
+    printf '0' > {q_state}/"${{b%.plist}}" ;;
+esac
+""")
+    os.chmod(t.p("bin", "launchctl"), 0o755)
+    t0 = at("2026-12-31", "16:00")
+    src = t.look("fsev_w", t0, [fsev_row(312, 33e9)], memory=[2, 19.3], lsmp=LSMP_A, signals=t.p("signals"),
+                 ends_on="SIGTERM", reload_watches=True,
+                 after={"procs": [fsev_row(4711, 7e6)], "memory": [1, 3.7]})
+    rc, _, e = t.run("collect", plant=f"root,launchd={ld},src={src}")
+    with open(calls) as fh:
+        ran = fh.read().splitlines()
+    bootouts = [x for x in ran if x.startswith("bootout ")]
+    bootstraps = [x for x in ran if x.startswith("bootstrap ")]
+    t.is_("ADVERSARIAL: only loaded, idle WatchPaths/QueueDirectories daemons without RunAtLoad/KeepAlive are reloaded",
+          (rc, bootouts, [os.path.basename(x.split()[-1]) for x in bootstraps]),
+          (0, ["bootout system/eu.no-panic.broken-watcher", "bootout system/eu.no-panic.folderAction_my-dl",
+               "bootout system/eu.no-panic.folderAction_my-sudo-helper"],
+           ["eu.no-panic.broken-watcher.plist", "eu.no-panic.folderAction_my-dl.plist",
+            "eu.no-panic.folderAction_my-sudo-helper.plist"]))
+    kept = restarts_kept(t)[-1]
+    t.is_("...fseventsd.json records the reloaded daemons and the left-alone ones with reasons",
+          (kept["reloaded"], kept["watches_left"]),
+          (["eu.no-panic.folderAction_my-dl", "eu.no-panic.folderAction_my-sudo-helper"],
+           ["eu.no-panic.broken-watcher (reload failed [rc 5])", "eu.no-panic.busy-watcher (running)",
+            "eu.no-panic.my-ai_publish (RunAtLoad)", "eu.no-panic.my-ai_py-my-ai (KeepAlive)"]))
+    t.has("...collect.log names the reloaded daemons", e,
+          "reloaded 2 watching daemon(s): eu.no-panic.folderAction_my-dl, eu.no-panic.folderAction_my-sudo-helper")
+    t.has("...collect.log warns on failed reload and counts those left alone", e,
+          "watch reload failed for eu.no-panic.broken-watcher [rc 5]: bootstrap failed")
+    t.has("...and points to fseventsd.json for the 4 left alone", e,
+          f"4 watching daemon(s) left alone (listed in {os.path.join(t.records(), 'fseventsd.json')})")
+    # When fseventsd does not end, no watching daemon is touched.
+    os.remove(calls)
+    os.remove(os.path.join(t.records(), "fseventsd.json"))
+    src2 = t.look("fsev_noend", t0 + 60, [fsev_row(312, 33e9)], memory=[2, 19.3], lsmp=LSMP_A,
+                  signals=t.p("signals"), ends_on="nothing", reload_watches=True, after={})
+    t.run("collect", plant=f"root,launchd={ld},src={src2}")
+    t.is_("ADVERSARIAL: fseventsd did not restart: no launchctl call made", os.path.exists(calls), False)
 
 
 def t_fsev_pause(t: T) -> None:
@@ -5014,6 +5194,8 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
      t_fsev_real_case),
     ("fseventsd: the full message queues lsmp lists are kept though it ends with an error", t_fsev_lsmp_rc),
     ("fseventsd: TERM ignored -- KILL; ended by neither -- recorded as still running", t_fsev_kill),
+    ("fseventsd: after restart, loaded idle WatchPaths/QueueDirectories daemons are reloaded and the rest listed",
+     t_fsev_reload_watches),
     ("fseventsd: grown again within FSEVENTSD_RESTART_PAUSE -- one mail, no restart until it is over", t_fsev_pause),
     ("fseventsd: an interrupted restart counts for the pause; an unreadable record of them restarts nothing",
      t_fsev_interrupted),

@@ -134,7 +134,12 @@ never stops: at 33 GB it filled a Mac's swap, and all that waits on the budget s
 `FSEVENTSD_MEMORY_MAX` set (`500M`), the collector looks at it each minute, and over that size it records the full
 message queues (`lsmp -a`: whose owner does not read what it is sent), ends it with TERM, with KILL when it still
 runs 30 s later, and waits for the one launchd starts in its place. A program that watches folders may miss the
-changes of that moment. It happens once in `FSEVENTSD_RESTART_PAUSE`: grown again within it, one mail goes out
+changes of that moment, and on macOS a launchd job with `WatchPaths` or `QueueDirectories` loaded before the
+restart can stop firing until it is reloaded (observed on ada, 2026-12-31: a `WatchPaths` daemon stayed dead until
+`bootout` + `bootstrap`). Once the new `fseventsd` runs, my-load reloads every loaded, idle LaunchDaemon in
+`/Library/LaunchDaemons` that has `WatchPaths` or `QueueDirectories` and neither `RunAtLoad` nor `KeepAlive`;
+running, `RunAtLoad`, `KeepAlive` and per-user LaunchAgent watching jobs are left alone, counted in `collect.log`
+and listed in `<records>/fseventsd.json` so they can be reloaded by hand if their watches stop. It happens once in `FSEVENTSD_RESTART_PAUSE`: grown again within it, one mail goes out
 through `WARN_COMMAND`, and the next restart comes by itself when the pause is over. What makes it grow is not
 known: this treats the symptom. The last 50 restarts are in `<records>/fseventsd.json`, before and after; the view
 and `explain` show those of their span:
